@@ -1102,6 +1102,329 @@ select {
   background: #131722;
 }
 
+.nifty-options-overview {
+  display: grid;
+  gap: 14px;
+  margin: 18px 0;
+  padding: 14px;
+  border: 1px solid var(--app-border);
+  border-radius: 8px;
+  background: var(--control-background);
+  color: var(--app-text);
+}
+
+.nifty-options-heading,
+.nifty-expiry-heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.nifty-options-heading h3,
+.nifty-expiry-heading h4 {
+  margin: 0;
+  color: var(--app-text);
+  font-size: 15px;
+}
+
+.nifty-options-heading p,
+.nifty-expiry-heading span {
+  margin: 5px 0 0;
+  color: var(--muted-text);
+  font-size: 12px;
+}
+
+.nifty-quote-refresh-note {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted-text);
+  font-size: 11px;
+}
+
+.nifty-timeframe-badge {
+  flex: 0 0 auto;
+  padding: 5px 8px;
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  color: var(--app-text);
+  font-size: 12px;
+}
+
+.nifty-chart-heading-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.nifty-fullscreen-button {
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 1px solid var(--app-border);
+  border-radius: 5px;
+  background: var(--control-background);
+  color: var(--app-text);
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.nifty-chart-fullscreen-frame:fullscreen {
+  box-sizing: border-box;
+  width: 100vw;
+  height: 100vh;
+  overflow: auto;
+  padding: 16px;
+  background: var(--app-background);
+  color: var(--app-text);
+}
+
+.nifty-chart-fullscreen-frame:fullscreen .nifty-options-chart {
+  height: min(58vh, 760px);
+  min-height: 340px;
+}
+
+.nifty-chart-controls {
+  display: grid;
+  gap: 10px;
+}
+
+.nifty-timeframe-control {
+  display: flex;
+  width: max-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border: 1px solid var(--app-border);
+  border-radius: 6px;
+}
+
+.nifty-timeframe-control button {
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 0;
+  border-right: 1px solid var(--app-border);
+  background: transparent;
+  color: var(--muted-text);
+  cursor: pointer;
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.nifty-timeframe-control button:last-child {
+  border-right: 0;
+}
+
+.nifty-timeframe-control button.selected {
+  background: var(--app-accent);
+  color: #fff;
+}
+
+.nifty-indicator-control {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+}
+
+.nifty-indicator-control label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted-text);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.nifty-indicator-control input {
+  accent-color: var(--app-accent);
+}
+
+.nifty-options-chart {
+  width: 100%;
+  height: 420px;
+  min-width: 0;
+}
+
+.nifty-options-signal,
+.nifty-options-indicators {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.nifty-options-signal > div,
+.nifty-options-indicators > div {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 9px 10px;
+  border-left: 2px solid var(--app-accent);
+  background: var(--panel-background);
+}
+
+.nifty-options-signal span,
+.nifty-options-indicators span {
+  color: var(--muted-text);
+  font-size: 11px;
+}
+
+.nifty-options-signal strong,
+.nifty-options-indicators strong {
+  color: var(--app-text);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+
+.nifty-level-explanation {
+  margin: 0;
+  padding-top: 10px;
+  border-top: 1px solid var(--app-border);
+  color: var(--muted-text);
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.nifty-expiry-table-wrap {
+  display: grid;
+  gap: 9px;
+  min-width: 0;
+}
+
+.nifty-premium-estimates {
+  display: grid;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--app-border);
+}
+
+.nifty-premium-estimate-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 9px;
+}
+
+.nifty-premium-estimate-grid > div {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 9px 10px;
+  border-left: 2px solid var(--app-accent);
+  background: var(--panel-background);
+}
+
+.nifty-premium-estimate-grid span {
+  color: var(--muted-text);
+  font-size: 11px;
+}
+
+.nifty-premium-estimate-grid strong {
+  color: var(--app-text);
+  font-size: 14px;
+}
+
+.nifty-one-lot-summary {
+  display: grid;
+  gap: 8px;
+}
+
+.nifty-one-lot-summary h5 {
+  margin: 0;
+  color: var(--app-text);
+  font-size: 13px;
+}
+
+.nifty-one-lot-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+  gap: 8px;
+}
+
+.nifty-one-lot-item {
+  display: grid;
+  gap: 5px;
+  min-width: 0;
+  padding: 9px 10px;
+  border-left: 2px solid var(--app-border);
+  background: var(--panel-background);
+}
+
+.nifty-one-lot-item span {
+  color: var(--muted-text);
+  font-size: 11px;
+}
+
+.nifty-one-lot-item strong {
+  font-size: 14px;
+}
+
+.nifty-one-lot-item.cost,
+.nifty-one-lot-item.max-risk {
+  border-left-color: var(--app-accent);
+}
+
+.nifty-one-lot-item.loss {
+  border-left-color: #e35d6a;
+}
+
+.nifty-one-lot-item.loss strong {
+  color: #e35d6a;
+}
+
+.nifty-one-lot-item.profit {
+  border-left-color: #24a884;
+}
+
+.nifty-one-lot-item.profit strong {
+  color: #24a884;
+}
+
+.nifty-expiry-table-wrap > .subtle-note {
+  margin: 0;
+}
+
+.nifty-expiry-heading span {
+  margin: 0;
+  text-align: right;
+}
+
+.nifty-expiry-table-scroll {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.nifty-expiry-table {
+  width: 100%;
+  min-width: 440px;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.nifty-expiry-table th,
+.nifty-expiry-table td {
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--app-border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.nifty-expiry-table thead th {
+  color: var(--muted-text);
+  font-weight: 600;
+}
+
+.nifty-expiry-table tbody th {
+  color: var(--app-text);
+  font-weight: 600;
+}
+
+.nifty-expiry-table a {
+  color: var(--app-accent);
+  text-decoration: none;
+}
+
+.nifty-expiry-table a:hover {
+  text-decoration: underline;
+}
+
 .option-chain-info p {
   margin: 8px 0 12px;
 }

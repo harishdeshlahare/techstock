@@ -8,6 +8,7 @@ import { searchIndianIndices } from './indices.js';
 import { getPriceActionContext } from './priceAction.js';
 import {
   buildGrowwOptionUrl,
+  buildNiftyTrendSetup,
   buildOptionsTechnicalSetup,
   calculateOptionExpiryPnl,
   calculateOptionGreeks,
@@ -128,6 +129,40 @@ describe('market-data utilities', () => {
     expect(getOptionExpiryStatus('2026-11-26', '2026-11-20')).toBe('active');
   });
 
+  it('builds and parses exact NIFTY weekly expiry contracts', () => {
+    const referenceDate = new Date('2026-11-20T12:00:00Z');
+    const weeklyUrl = buildGrowwOptionUrl({
+      indexId: 'nifty',
+      expiryDate: '2026-12-08',
+      strike: 25450,
+      optionType: 'CE',
+      referenceDate,
+    });
+    expect(weeklyUrl).toBe('https://groww.in/options/nifty/NIFTY26D0825450CE');
+    expect(parseGrowwOptionUrl(weeklyUrl)).toMatchObject({
+      expiryDate: '2026-12-08',
+      strike: 25450,
+      optionType: 'CE',
+      expiryType: 'weekly',
+    });
+    expect(buildGrowwOptionUrl({
+      indexId: 'nifty',
+      expiryDate: '2027-01-05',
+      strike: 23900,
+      optionType: 'PE',
+      referenceDate,
+    })).toBe('https://groww.in/options/nifty/NIFTY2710523900PE');
+    expect(getUpcomingScheduledExpiryDates('nifty', 3, referenceDate))
+      .toEqual(['2026-11-24', '2026-12-01', '2026-12-08']);
+    expect(() => buildGrowwOptionUrl({
+      indexId: 'nifty',
+      expiryDate: '2026-12-09',
+      strike: 25450,
+      optionType: 'CE',
+      referenceDate,
+    })).toThrow(/scheduled NIFTY weekly expiry/);
+  });
+
   it('creates conditional underlying-index levels for calls and puts', () => {
     const candles = Array.from({ length: 60 }, (_, index) => {
       const close = 100 + index * 0.5;
@@ -142,8 +177,26 @@ describe('market-data utilities', () => {
     });
     const callSetup = buildOptionsTechnicalSetup(candles, 'CE');
     const putSetup = buildOptionsTechnicalSetup(candles, 'PE');
-    expect(callSetup).toMatchObject({ trend: 'Bullish', aligned: true, setupDirection: 'Long', entry: 130 });
-    expect(putSetup).toMatchObject({ trend: 'Bullish', aligned: false, setupDirection: 'Short', entry: 129 });
+    expect(callSetup).toMatchObject({
+      trend: 'Bullish', aligned: true, breakoutConfirmed: false, entryConfirmed: false,
+      signalStatus: 'Wait', setupDirection: 'Long', entry: 129.5,
+    });
+    expect(putSetup).toMatchObject({
+      trend: 'Bullish', aligned: false, breakoutConfirmed: false, entryConfirmed: false,
+      signalStatus: 'Wait', setupDirection: 'Short', entry: 128.5,
+    });
+    const breakoutCandles = [...candles];
+    breakoutCandles[breakoutCandles.length - 1] = { ...breakoutCandles.at(-1), high: 130.5, close: 130.1 };
+    expect(buildOptionsTechnicalSetup(breakoutCandles, 'CE')).toMatchObject({
+      aligned: true, breakoutConfirmed: true, entryConfirmed: true, signalStatus: 'Confirmed', entry: 129.5,
+    });
+    expect(buildNiftyTrendSetup(candles, { timeZone: 'UTC' })).toMatchObject({
+      trend: 'Bullish', optionType: 'CE', signalStatus: 'Wait for confirmation',
+      strategy: '15-minute EMA 9/21 trend + VWAP + previous-candle breakout',
+      momentumAligned: false, stopDistance: expect.any(Number), stopMethod: expect.any(String),
+    });
+    expect(buildNiftyTrendSetup(candles.map((candle) => ({ ...candle, volume: 0 })), { timeZone: 'UTC' }))
+      .toMatchObject({ vwapAvailable: false, vwapAligned: true, signalStatus: 'Wait for confirmation' });
     expect(callSetup.stop).toBeLessThan(callSetup.entry);
     expect(callSetup.target1).toBeGreaterThan(callSetup.entry);
     expect(() => buildOptionsTechnicalSetup(candles.slice(0, 20), 'CE')).toThrow(/22 completed daily/);

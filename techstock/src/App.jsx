@@ -8,7 +8,7 @@ import { getMarketStatus } from './lib/marketStatus.js';
 import { getPriceActionContext } from './lib/priceAction.js';
 import { evaluateEntrySignals, getSignalLevelLookback } from './lib/signalRules.js';
 import { DEFAULT_YAHOO_API_BASE_URL, fetchYahooJson, getClosedCandles, getYahooSymbol, normalizeYahooProxyUrl, parseYahooCandles } from './lib/yahoo.js';
-import { searchIndianIndices } from './lib/indices.js';
+import { INDIAN_INDICES, searchIndianIndices } from './lib/indices.js';
 import { TRADING_THRESHOLDS } from './lib/config/costs.js';
 import ChartView from './components/ChartView.jsx';
 import TradeReportPanel from './components/TradeReportPanel.jsx';
@@ -408,6 +408,15 @@ function App() {
   const [scannerError, setScannerError] = useState('');
   const [customScannerStocks, setCustomScannerStocks] = useState(loadCustomScannerStocks);
   const [selectedOptionsIndex, setSelectedOptionsIndex] = useState('nifty');
+  const [selectedOptionsQuote, setSelectedOptionsQuote] = useState(null);
+  const optionsSidebarIndex = INDIAN_INDICES.find((index) => index.id === selectedOptionsIndex) || INDIAN_INDICES[0];
+  const sidebarStock = activeTab === 'options'
+    ? {
+      ...optionsSidebarIndex,
+      price: selectedOptionsQuote?.indexId === selectedOptionsIndex ? selectedOptionsQuote.price : null,
+      isOptionsUnderlying: true,
+    }
+    : selectedStock;
   const [scannerSort, setScannerSort] = useState('score');
   const [showOnlyQualified, setShowOnlyQualified] = useState(false);
   const [backtestResult, setBacktestResult] = useState(null);
@@ -1891,10 +1900,11 @@ function App() {
       )}
 
       <div className="dashboard-layout">
-        <WorkspaceSidebar activeTab={activeTab} onNavigate={changeActiveTab} stock={selectedStock} />
+        <WorkspaceSidebar activeTab={activeTab} onNavigate={changeActiveTab} stock={sidebarStock} />
 
         <main className="dashboard-main">
       {/* Controls */}
+      {activeTab !== 'options' && (
       <div className="controls">
         <select
           value={market}
@@ -1975,6 +1985,7 @@ function App() {
         {lastUpdated && <span className="last-updated">Last updated {new Date(lastUpdated).toLocaleTimeString()}</span>}
         {loading && <span className="updating-indicator" role="status">Updating…</span>}
       </div>
+      )}
 
       <WorkspaceTabs activeTab={activeTab} onNavigate={changeActiveTab} />
 
@@ -2186,6 +2197,7 @@ function App() {
         <OptionsPanel
           selectedIndexId={selectedOptionsIndex}
           onSelectIndex={setSelectedOptionsIndex}
+          onUnderlyingQuote={setSelectedOptionsQuote}
           yahooApiBaseUrl={yahooApiBaseUrl}
         />
       )}
@@ -2697,8 +2709,9 @@ function App() {
         </main>
         <MarketInspector
           marketOpen={marketOpen}
-          stock={selectedStock}
-          analysis={analysis}
+          stock={sidebarStock}
+          analysis={activeTab === 'options' ? null : analysis}
+          optionsSetup={activeTab === 'options' ? selectedOptionsQuote?.setup : null}
           onOpenHistory={() => changeActiveTab('history')}
           onOpenReport={() => changeActiveTab('report')}
         />

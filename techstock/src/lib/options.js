@@ -1,4 +1,4 @@
-import { getTrend } from './indicators.js';
+import { calculateEMA, calculateRSI, calculateVWAP, getTrend } from './indicators.js';
 import { buildTradeLevels, findSupportResistance } from './levels.js';
 
 const MONTHS = {
@@ -24,6 +24,16 @@ function getMonthlyExpiryDate(indexId, year, month) {
   const weekday = getMonthlyExpiryWeekday(indexId, year, month);
   const daysBack = (lastDay.getUTCDay() - weekday + 7) % 7;
   return new Date(Date.UTC(year, month, lastDay.getUTCDate() - daysBack));
+}
+
+function getWeeklyMonthCode(month) {
+  if (month >= 1 && month <= 9) return String(month);
+  return { 10: 'O', 11: 'N', 12: 'D' }[month];
+}
+
+function getWeeklyMonthNumber(code) {
+  if (/^[1-9]$/.test(code)) return Number(code);
+  return { O: 10, N: 11, D: 12 }[code] || 0;
 }
 
 function parseGrowwUrl(value) {
@@ -62,12 +72,31 @@ export function parseGrowwOptionUrl(value) {
 
   const routeIndex = match[1].toUpperCase();
   const symbol = match[2].replace(/-/g, '').toUpperCase();
-  const contractMatch = symbol.match(/^(NIFTY|BANKNIFTY|SENSEX)(\d{2})([A-Z]{3})(\d+)(CE|PE)$/);
-  if (!contractMatch) {
+  const monthlyMatch = symbol.match(/^(NIFTY|BANKNIFTY|SENSEX)(\d{2})([A-Z]{3})(\d+)(CE|PE)$/);
+  const weeklyMatch = symbol.match(/^(NIFTY)(\d{2})([1-9OND])(\d{2})(\d+)(CE|PE)$/);
+  if (!monthlyMatch && !weeklyMatch) {
     throw new Error('The option symbol must include an expiry date, strike, and CE or PE.');
   }
-  const [, prefix, yearText, monthText, strikeDigits, optionType] = contractMatch;
-  const index = INDEX_DETAILS[prefix];
+  const [, prefix, yearText, monthText, dayText, weeklyStrike, weeklyType] = weeklyMatch || [];
+  const [, monthlyPrefix, monthlyYear, monthlyMonth, monthlyStrike, monthlyType] = monthlyMatch || [];
+  const isWeekly = Boolean(weeklyMatch);
+  const resolvedPrefix = isWeekly ? prefix : monthlyPrefix;
+  const resolvedYear = isWeekly ? yearText : monthlyYear;
+  const resolvedStrike = isWeekly ? weeklyStrike : monthlyStrike;
+  const optionType = isWeekly ? weeklyType : monthlyType;
+  const symbolMonth = isWeekly ? getWeeklyMonthNumber(monthText) - 1 : MONTHS[monthlyMonth];
+  const year = 2000 + Number(resolvedYear);
+  if (Number(resolvedYear) < 20 || Number(resolvedYear) > 39) {
+    throw new Error('The option symbol contains an unsupported expiry year.');
+  }
+  if (symbolMonth < 0 || symbolMonth > 11) throw new Error('The option symbol contains an invalid expiry month.');
+  const day = isWeekly ? Number(dayText) : null;
+  const expiry = isWeekly
+    ? new Date(Date.UTC(year, symbolMonth, day))
+    : getMonthlyExpiryDate(INDEX_DETAILS[resolvedPrefix].id, year, symbolMonth);
+  if (isWeekly && expiry.getUTCDate() !== day) throw new Error('The option symbol contains an invalid expiry date.');
+
+  const index = INDEX_DETAILS[resolvedPrefix];
   const routeIndexId = routeIndex === 'NIFTY'
     ? 'nifty'
     : routeIndex === 'SP-BSE-SENSEX'
@@ -76,18 +105,10 @@ export function parseGrowwOptionUrl(value) {
   if (index.id !== routeIndexId) {
     throw new Error('The option symbol does not match the Groww URL index.');
   }
-  const month = MONTHS[monthText];
-  const year = 2000 + Number(yearText);
-  if (Number(yearText) < 20 || Number(yearText) > 39) {
-    throw new Error('The option symbol contains an unsupported expiry year.');
-  }
-  if (month === undefined) throw new Error('The option symbol contains an invalid expiry month.');
-  const strike = Number(strikeDigits);
+  const strike = Number(resolvedStrike);
   if (!isPlausibleIndexStrike(strike)) {
     throw new Error('The option symbol contains an invalid index strike.');
   }
-  const expiry = getMonthlyExpiryDate(index.id, year, month);
-
   return {
     symbol,
     indexId: index.id,
@@ -95,6 +116,7 @@ export function parseGrowwOptionUrl(value) {
     expiryDate: expiry.toISOString().slice(0, 10),
     strike,
     optionType,
+    expiryType: isWeekly ? 'weekly' : 'monthly',
   };
 }
 
@@ -114,18 +136,25 @@ export function buildGrowwOptionUrl({ indexId, expiryDate, strike, optionType, r
   const scheduledExpiry = getMonthlyExpiryDate(indexId, expiry.getUTCFullYear(), expiry.getUTCMonth())
     .toISOString()
     .slice(0, 10);
-  if (expiryDate !== scheduledExpiry) {
-    throw new Error(`Choose the scheduled monthly expiry date: ${scheduledExpiry}.`);
+  const isMonthlyExpiry = expiryDate === scheduledExpiry;
+  const isNiftyWeeklyExpiry = indexId === 'nifty' && !isMonthlyExpiry &&
+    expiry.getUTCDay() === getMonthlyExpiryWeekday('nifty', expiry.getUTCFullYear(), expiry.getUTCMonth());
+  if (!isMonthlyExpiry && !isNiftyWeeklyExpiry) {
+    throw new Error(indexId === 'nifty'
+      ? 'Choose a scheduled NIFTY weekly expiry (Tuesday, subject to exchange holidays).'
+      : `Choose the scheduled monthly expiry date: ${scheduledExpiry}.`);
   }
   const numericStrike = Number(strike);
   if (!isPlausibleIndexStrike(numericStrike) || !Number.isInteger(numericStrike)) {
     throw new Error('Enter a valid whole-number index strike.');
   }
   if (!['CE', 'PE'].includes(optionType)) throw new Error('Choose CE or PE.');
-  const month = Object.keys(MONTHS).find((key) => MONTHS[key] === expiry.getUTCMonth());
   const year = String(expiry.getUTCFullYear()).slice(-2);
   const symbolPrefix = indexId === 'nifty' ? 'NIFTY' : indexId === 'sensex' ? 'SENSEX' : 'BANKNIFTY';
-  const symbol = `${symbolPrefix}${year}${month}${numericStrike}${optionType}`;
+  const month = Object.keys(MONTHS).find((key) => MONTHS[key] === expiry.getUTCMonth());
+  const symbol = isNiftyWeeklyExpiry
+    ? `${symbolPrefix}${year}${getWeeklyMonthCode(expiry.getUTCMonth() + 1)}${String(expiry.getUTCDate()).padStart(2, '0')}${numericStrike}${optionType}`
+    : `${symbolPrefix}${year}${month}${numericStrike}${optionType}`;
   return `https://groww.in/options/${index.slug}/${symbol}`;
 }
 
@@ -138,6 +167,20 @@ export function getUpcomingScheduledExpiryDates(indexId, count = 3, referenceDat
   const index = Object.values(INDEX_DETAILS).find((details) => details.id === indexId);
   if (!index) throw new Error('Choose a supported index.');
   const indiaDate = getIndiaDateKey(referenceDate);
+  if (indexId === 'nifty') {
+    const [currentYear, currentMonth, currentDay] = indiaDate.split('-').map(Number);
+    const cursor = new Date(Date.UTC(currentYear, currentMonth - 1, currentDay));
+    const dates = [];
+    for (let offset = 0; offset < 60 && dates.length < count; offset += 1) {
+      const year = cursor.getUTCFullYear();
+      const month = cursor.getUTCMonth();
+      if (cursor.getUTCDay() === getMonthlyExpiryWeekday('nifty', year, month)) {
+        dates.push(cursor.toISOString().slice(0, 10));
+      }
+      cursor.setUTCDate(cursor.getUTCDate() + 1);
+    }
+    return dates;
+  }
   const [currentYear, currentMonth] = indiaDate.split('-').map(Number);
   const dates = [];
   for (let offset = 0; offset < 12 && dates.length < count; offset += 1) {
@@ -154,7 +197,77 @@ export function getNextScheduledExpiryDate(indexId, referenceDate = new Date()) 
   const upcoming = getUpcomingScheduledExpiryDates(indexId, 2, referenceDate)
     .find((date) => date > indiaDate);
   if (upcoming) return upcoming;
-  throw new Error('Unable to determine the next scheduled monthly expiry.');
+  throw new Error('Unable to determine the next scheduled expiry.');
+}
+
+export function buildNiftyTrendSetup(candles, options = {}) {
+  if (!Array.isArray(candles) || candles.length < 22) {
+    throw new Error(`At least 22 completed ${options.interval || '15min'} index candles are required for analysis.`);
+  }
+  const lastCandle = candles.at(-1);
+  const previousCandle = candles.at(-2);
+  const trend = getTrend(candles);
+  const direction = trend === 'Bullish' ? 'Long' : trend === 'Bearish' ? 'Short' : null;
+  const optionType = direction === 'Long' ? 'CE' : direction === 'Short' ? 'PE' : null;
+  const entry = direction === 'Long' ? previousCandle.high : direction === 'Short' ? previousCandle.low : null;
+  const ema9 = calculateEMA(candles, 9).at(-1)?.value ?? null;
+  const ema21 = calculateEMA(candles, 21).at(-1)?.value ?? null;
+  const rsi = calculateRSI(candles, 14).at(-1)?.value ?? null;
+  const vwap = calculateVWAP(candles, options.timeZone || 'Asia/Kolkata').at(-1)?.value ?? null;
+  const breakoutConfirmed = direction === 'Long'
+    ? lastCandle.close > entry
+    : direction === 'Short'
+      ? lastCandle.close < entry
+      : false;
+  const vwapAligned = direction === 'Long'
+    ? !Number.isFinite(vwap) || lastCandle.close > vwap
+    : direction === 'Short'
+      ? !Number.isFinite(vwap) || lastCandle.close < vwap
+      : false;
+  const momentumAligned = direction === 'Long'
+    ? Number.isFinite(rsi) && rsi >= 50 && rsi < 70
+    : direction === 'Short'
+      ? Number.isFinite(rsi) && rsi <= 50 && rsi > 30
+      : false;
+  const entryConfirmed = Boolean(direction && breakoutConfirmed && vwapAligned && momentumAligned);
+  const levels = findSupportResistance(candles, options.lookback || 120);
+  const timeframeLabel = {
+    '1min': '1-minute',
+    '5min': '5-minute',
+    '15min': '15-minute',
+    '1h': '1-hour',
+    '1day': 'daily',
+  }[options.interval] || options.interval || '15-minute';
+  const tradeLevels = direction
+    ? buildTradeLevels({ direction, entry, atr: levels.atr, supports: levels.supports, resistances: levels.resistances })
+    : null;
+
+  return {
+    trend,
+    optionType,
+    setupDirection: direction,
+    entry,
+    stop: tradeLevels?.stop ?? null,
+    stopDistance: tradeLevels?.stopDistance ?? null,
+    stopMethod: tradeLevels?.method ?? null,
+    target1: tradeLevels?.target1 ?? null,
+    target2: tradeLevels?.target2 ?? null,
+    ema9,
+    ema21,
+    vwap,
+    rsi,
+    breakoutConfirmed,
+    vwapAligned,
+    momentumAligned,
+    entryConfirmed,
+    signalStatus: entryConfirmed ? 'Confirmed' : direction ? 'Wait for confirmation' : 'Sideways',
+    vwapAvailable: Number.isFinite(vwap),
+    strategy: Number.isFinite(vwap)
+      ? `${timeframeLabel} EMA 9/21 trend + VWAP + previous-candle breakout`
+      : `${timeframeLabel} EMA 9/21 trend + RSI + previous-candle breakout (VWAP unavailable)`,
+    candleTime: lastCandle.time,
+    timeframe: options.interval || '15min',
+  };
 }
 
 export function getOptionStrikeStep(indexId) {
@@ -344,10 +457,16 @@ export function buildOptionsTechnicalSetup(candles, optionType, options = {}) {
   if (!['CE', 'PE'].includes(optionType)) throw new Error('The option type must be CE or PE.');
 
   const lastCandle = candles.at(-1);
+  const previousCandle = candles.at(-2);
   const direction = optionType === 'CE' ? 'Long' : 'Short';
   const levels = findSupportResistance(candles, options.lookback || 120);
   const trend = getTrend(candles);
-  const entry = direction === 'Long' ? lastCandle.high : lastCandle.low;
+  const entry = direction === 'Long' ? previousCandle.high : previousCandle.low;
+  const aligned = (optionType === 'CE' && trend === 'Bullish') || (optionType === 'PE' && trend === 'Bearish');
+  const breakoutConfirmed = direction === 'Long'
+    ? lastCandle.close > entry
+    : lastCandle.close < entry;
+  const entryConfirmed = aligned && breakoutConfirmed;
   const tradeLevels = buildTradeLevels({
     direction,
     entry,
@@ -358,7 +477,10 @@ export function buildOptionsTechnicalSetup(candles, optionType, options = {}) {
 
   return {
     trend,
-    aligned: (optionType === 'CE' && trend === 'Bullish') || (optionType === 'PE' && trend === 'Bearish'),
+    aligned,
+    breakoutConfirmed,
+    entryConfirmed,
+    signalStatus: entryConfirmed ? 'Confirmed' : 'Wait',
     setupDirection: direction,
     entry,
     stop: tradeLevels.stop,
