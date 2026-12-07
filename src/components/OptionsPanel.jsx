@@ -1,6 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
+import { CandlestickSeries, createChart, HistogramSeries, LineSeries } from 'lightweight-charts';
 import {
   buildGrowwOptionUrl,
+  buildNiftyTrendSetup,
   buildOptionsTechnicalSetup,
   calculateOptionExpiryPnl,
   calculateOptionGreeks,
@@ -17,7 +19,8 @@ import { fetchYahooJson, getClosedCandles, parseYahooCandles } from '../lib/yaho
 import { fetchGrowwOptionQuote } from '../lib/groww.js';
 import { INDIAN_INDICES } from '../lib/indices.js';
 import { backtestSignals } from '../lib/backtest.js';
-import { getTrend } from '../lib/indicators.js';
+import { calculateEMA, calculateRSI, calculateVWAP, getTrend } from '../lib/indicators.js';
+import { findSupportResistance } from '../lib/levels.js';
 
 const OPTION_INDICES = INDIAN_INDICES;
 const OPTION_TIMEFRAMES = {
@@ -32,6 +35,13 @@ function formatPrice(price) {
   return Number.isFinite(price)
     ? new Intl.NumberFormat('en-IN', { maximumFractionDigits: 2 }).format(price)
     : '—';
+}
+
+function formatRewardRisk(entry, stop, target) {
+  const risk = Math.abs(entry - stop);
+  const reward = Math.abs(target - entry);
+  if (![risk, reward].every(Number.isFinite) || risk <= 0) return '—';
+  return `1:${(reward / risk).toFixed(2)}`;
 }
 
 function formatExpiry(date) {
@@ -61,13 +71,13 @@ function formatUnderlyingMove(value, baseline) {
   return `${sign}${formatPrice(difference)} pts (${sign}${percent.toFixed(2)}%)`;
 }
 
-export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiBaseUrl }) {
+export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderlyingQuote, yahooApiBaseUrl }) {
   const [expiryDate, setExpiryDate] = useState(() => getNextScheduledExpiryDate('nifty'));
   const [strike, setStrike] = useState('');
   const [optionType, setOptionType] = useState('CE');
   const [autoDirection, setAutoDirection] = useState(true);
   const [contractUrlInput, setContractUrlInput] = useState('');
-  const [analysisTimeframe, setAnalysisTimeframe] = useState('1h');
+  const [analysisTimeframe, setAnalysisTimeframe] = useState('15min');
   const [backtestStrategy, setBacktestStrategy] = useState('support-resistance');
   const [premiumMovePoints, setPremiumMovePoints] = useState('100');
   const [premiumVolatility, setPremiumVolatility] = useState('15');
@@ -76,6 +86,17 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
   const [optionQuote, setOptionQuote] = useState(null);
   const [quoteRefreshKey, setQuoteRefreshKey] = useState(0);
   const [currentSpot, setCurrentSpot] = useState(null);
+  const [quoteUpdatedAt, setQuoteUpdatedAt] = useState(null);
+  const [underlyingCandles, setUnderlyingCandles] = useState([]);
+  const [underlyingSetup, setUnderlyingSetup] = useState(null);
+  const [showVolume, setShowVolume] = useState(true);
+  const [showEMA, setShowEMA] = useState(true);
+  const [showVWAP, setShowVWAP] = useState(true);
+  const [showRSI, setShowRSI] = useState(true);
+  const [showSR, setShowSR] = useState(true);
+  const underlyingChartContainerRef = useRef(null);
+  const underlyingChartFrameRef = useRef(null);
+  const [chartFullscreen, setChartFullscreen] = useState(false);
   const [spotLoading, setSpotLoading] = useState(true);
   const [spotError, setSpotError] = useState('');
   const [analysis, setAnalysis] = useState(null);
@@ -98,40 +119,184 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
   useEffect(() => {
     const controller = new AbortController();
 
-    async function loadCurrentIndexValue() {
+    async function loadUnderlyingChart() {
+      setSpotLoading(true);
       setSpotError('');
+      setUnderlyingCandles([]);
+      setUnderlyingSetup(null);
+      setCurrentSpot(null);
+      onUnderlyingQuote?.({ indexId: selectedIndex.id, price: null, setup: null });
       try {
-        const params = new URLSearchParams({ interval: '1d', range: '5d', events: 'div,splits' });
+        const selectedTimeframe = OPTION_TIMEFRAMES[analysisTimeframe];
+        const params = new URLSearchParams({
+          interval: selectedTimeframe.interval,
+          range: selectedTimeframe.range,
+          events: 'div,splits',
+        });
         const data = await fetchYahooJson(
           `/api/yahoo/v8/finance/chart/${encodeURIComponent(selectedIndex.yahooSymbol)}?${params}`,
           yahooApiBaseUrl,
           { ttl: 30_000, signal: controller.signal },
         );
         const result = data.chart?.result?.[0];
-        const candles = parseYahooCandles(result);
+        const candles = getClosedCandles(parseYahooCandles(result), result, analysisTimeframe);
         const quote = Number(result?.meta?.regularMarketPrice);
-        const latestClose = getClosedCandles(candles, result, '1day').at(-1)?.close;
+        const latestClose = candles.at(-1)?.close;
         const price = Number.isFinite(quote) && quote > 0 ? quote : latestClose;
-        if (data.chart?.error || !Number.isFinite(price)) {
-          throw new Error(data.chart?.error?.description || 'No current index value was returned.');
+        if (data.chart?.error || candles.length < 22 || !Number.isFinite(price)) {
+          throw new Error(data.chart?.error?.description || `At least 22 completed ${selectedTimeframe.label} index candles are required.`);
         }
         if (controller.signal.aborted) return;
+        setUnderlyingCandles(candles);
+        const setup = buildNiftyTrendSetup(candles, {
+          interval: analysisTimeframe,
+          timeZone: result.meta?.exchangeTimezoneName || 'Asia/Kolkata',
+        });
+        setUnderlyingSetup(setup);
         setCurrentSpot({
           price,
-          source: Number.isFinite(quote) && quote > 0 ? 'Yahoo Finance index quote' : 'Last available daily close',
+          source: Number.isFinite(quote) && quote > 0 ? 'Yahoo Finance index quote' : `Last completed ${selectedTimeframe.label} close`,
         });
+        setQuoteUpdatedAt(new Date());
+        onUnderlyingQuote?.({ indexId: selectedIndex.id, price, setup });
         const step = getOptionStrikeStep(selectedIndex.id);
         setStrike((currentStrike) => currentStrike || String(Math.round(price / step) * step));
       } catch (quoteError) {
-        if (!controller.signal.aborted) setSpotError(quoteError.message || 'Unable to load the current index value.');
+        if (!controller.signal.aborted) {
+          setSpotError(quoteError.message || `Unable to load the ${selectedTimeframe.label} underlying chart.`);
+          setUnderlyingCandles([]);
+          setUnderlyingSetup(null);
+        }
       } finally {
         if (!controller.signal.aborted) setSpotLoading(false);
       }
     }
 
-    loadCurrentIndexValue();
+    loadUnderlyingChart();
     return () => controller.abort();
-  }, [selectedIndex.id, selectedIndex.yahooSymbol, yahooApiBaseUrl]);
+  }, [selectedIndex.id, selectedIndex.yahooSymbol, yahooApiBaseUrl, analysisTimeframe, onUnderlyingQuote]);
+
+  useEffect(() => {
+    let active = true;
+    let controller;
+    async function refreshIndexQuote() {
+      controller?.abort();
+      controller = new AbortController();
+      try {
+        const params = new URLSearchParams({ interval: '1d', range: '1d', events: 'div,splits' });
+        const data = await fetchYahooJson(
+          `/api/yahoo/v8/finance/chart/${encodeURIComponent(selectedIndex.yahooSymbol)}?${params}`,
+          yahooApiBaseUrl,
+          { ttl: 0, force: true, signal: controller.signal },
+        );
+        const result = data.chart?.result?.[0];
+        const price = Number(result?.meta?.regularMarketPrice);
+        if (active && !data.chart?.error && Number.isFinite(price) && price > 0) {
+          const updatedAt = new Date();
+          setCurrentSpot({ price, source: 'Yahoo Finance index quote' });
+          setQuoteUpdatedAt(updatedAt);
+          onUnderlyingQuote?.({ indexId: selectedIndex.id, price, setup: underlyingSetup });
+        }
+      } catch {
+        if (controller.signal.aborted) return;
+      }
+    }
+    const timer = window.setInterval(refreshIndexQuote, 30_000);
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+      controller?.abort();
+    };
+  }, [selectedIndex.id, selectedIndex.yahooSymbol, yahooApiBaseUrl, underlyingSetup, onUnderlyingQuote]);
+
+  useEffect(() => {
+    if (autoDirection && underlyingSetup?.optionType && optionType !== underlyingSetup.optionType) {
+      setOptionType(underlyingSetup.optionType);
+    }
+  }, [autoDirection, underlyingSetup?.optionType, optionType]);
+
+  useEffect(() => {
+    const handleFullscreenChange = () => {
+      setChartFullscreen(document.fullscreenElement === underlyingChartFrameRef.current);
+    };
+    document.addEventListener('fullscreenchange', handleFullscreenChange);
+    return () => document.removeEventListener('fullscreenchange', handleFullscreenChange);
+  }, []);
+
+  useEffect(() => {
+    const container = underlyingChartContainerRef.current;
+    if (!container || !underlyingCandles.length) return undefined;
+    const styles = getComputedStyle(container);
+    const chart = createChart(container, {
+      width: container.clientWidth,
+      height: 420,
+      layout: {
+        background: { color: styles.getPropertyValue('--panel-background').trim() || '#111923' },
+        textColor: styles.getPropertyValue('--app-text').trim() || '#d5d9e0',
+      },
+      grid: { vertLines: { color: 'rgba(125, 140, 160, 0.12)' }, horzLines: { color: 'rgba(125, 140, 160, 0.12)' } },
+      rightPriceScale: { borderColor: 'rgba(125, 140, 160, 0.3)' },
+      timeScale: { borderColor: 'rgba(125, 140, 160, 0.3)', timeVisible: true, secondsVisible: false },
+    });
+    const candleSeries = chart.addSeries(CandlestickSeries, {
+      upColor: '#24a884',
+      downColor: '#e35d6a',
+      borderVisible: false,
+      wickUpColor: '#24a884',
+      wickDownColor: '#e35d6a',
+      priceLineVisible: true,
+    });
+    candleSeries.setData(underlyingCandles);
+    const ema9Series = chart.addSeries(LineSeries, { color: '#f0b44d', lineWidth: 2, title: 'EMA 9', visible: showEMA });
+    ema9Series.setData(calculateEMA(underlyingCandles, 9));
+    const ema21Series = chart.addSeries(LineSeries, { color: '#62a6e8', lineWidth: 2, title: 'EMA 21', visible: showEMA });
+    ema21Series.setData(calculateEMA(underlyingCandles, 21));
+    const vwapSeries = chart.addSeries(LineSeries, { color: '#b986d9', lineWidth: 1, title: 'VWAP', visible: showVWAP });
+    vwapSeries.setData(calculateVWAP(underlyingCandles, 'Asia/Kolkata'));
+    chart.addPane();
+    const volumeSeries = chart.addSeries(HistogramSeries, {
+      priceFormat: { type: 'volume' },
+      priceScaleId: '',
+      visible: showVolume,
+    }, 1);
+    volumeSeries.setData(underlyingCandles.map((candle) => ({
+      time: candle.time,
+      value: candle.volume,
+      color: candle.close >= candle.open ? '#24a884' : '#e35d6a',
+    })));
+    chart.addPane();
+    const rsiSeries = chart.addSeries(LineSeries, { color: '#b986d9', lineWidth: 2, title: 'RSI 14', visible: showRSI }, 2);
+    rsiSeries.setData(calculateRSI(underlyingCandles, 14));
+    rsiSeries.createPriceLine({ price: 70, color: '#e35d6a', lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+    rsiSeries.createPriceLine({ price: 30, color: '#24a884', lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+    chart.panes().forEach((pane, index) => pane.setStretchFactor([0.62, 0.18, 0.2][index] || 0.2));
+
+    const addReference = (price, title, color, lineStyle = 2, lineWidth = 1) => {
+      if (!Number.isFinite(price)) return;
+      candleSeries.createPriceLine({ price, title, color, lineStyle, lineWidth, axisLabelVisible: true });
+    };
+    if (showSR) {
+      const levels = findSupportResistance(underlyingCandles, 120, { interval: analysisTimeframe });
+      levels.supports.slice(0, 3).forEach((level, index) => addReference(level.price, `S${index + 1}`, '#24a884', 1));
+      levels.resistances.slice(0, 3).forEach((level, index) => addReference(level.price, `R${index + 1}`, '#e35d6a', 1));
+    }
+    if (underlyingSetup?.setupDirection) {
+      addReference(underlyingSetup.entry, 'Entry trigger', '#f0b44d', 2, 2);
+      addReference(underlyingSetup.stop, 'Stop', '#e35d6a');
+      addReference(underlyingSetup.target1, 'Target 1', '#24a884');
+      addReference(underlyingSetup.target2, 'Target 2', '#24a884');
+    }
+    chart.timeScale().fitContent();
+    const resizeObserver = new ResizeObserver((entries) => {
+      const { width, height } = entries[0]?.contentRect || {};
+      if (width > 0 && height > 0) chart.applyOptions({ width, height });
+    });
+    resizeObserver.observe(container);
+    return () => {
+      resizeObserver.disconnect();
+      chart.remove();
+    };
+  }, [underlyingCandles, underlyingSetup, analysisTimeframe, showVolume, showEMA, showVWAP, showRSI, showSR]);
 
   useEffect(() => {
     if (!generatedUrl) return undefined;
@@ -314,7 +479,7 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
   }
 
   const strikeStep = getOptionStrikeStep(selectedIndex.id);
-  const upcomingExpiries = getUpcomingScheduledExpiryDates(selectedIndex.id, 3);
+  const upcomingExpiries = getUpcomingScheduledExpiryDates(selectedIndex.id, selectedIndex.id === 'nifty' ? 4 : 3);
   const atmStrike = Number.isFinite(currentSpot?.price)
     ? Math.round(currentSpot.price / strikeStep) * strikeStep
     : null;
@@ -325,6 +490,27 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
       : (atmStrike || strikeStep);
     const next = Math.max(1000, Math.min(200000, Math.round((base + delta) / strikeStep) * strikeStep));
     setStrike(String(next));
+  }
+
+  async function toggleUnderlyingChartFullscreen() {
+    try {
+      if (document.fullscreenElement === underlyingChartFrameRef.current) {
+        await document.exitFullscreen();
+      } else {
+        await underlyingChartFrameRef.current?.requestFullscreen();
+      }
+    } catch (fullscreenError) {
+      setError(fullscreenError.message || 'Unable to open the underlying chart fullscreen.');
+    }
+  }
+
+  function getExpiryContractUrl(expiry, type) {
+    if (!atmStrike) return `https://groww.in/options/nifty?expiry=${expiry}`;
+    try {
+      return buildGrowwOptionUrl({ indexId: 'nifty', expiryDate: expiry, strike: atmStrike, optionType: type });
+    } catch {
+      return `https://groww.in/options/nifty?expiry=${expiry}`;
+    }
   }
 
   const activeOptionQuote = optionQuote?.url === generatedUrl ? optionQuote : null;
@@ -399,13 +585,88 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
       }
     })()
     : null;
+  const quoteImpliedVolatility = currentSpot?.price && Number.isFinite(Number(strike)) && Number.isFinite(premiumValue) && premiumValue > 0
+    ? estimateImpliedVolatility({
+      optionType,
+      strike: Number(strike),
+      underlyingPrice: currentSpot.price,
+      marketPremium: premiumValue,
+      expiryDate,
+    })
+    : null;
+  const premiumEstimateVolatility = quoteImpliedVolatility ?? premiumVolatilityValue;
+  const premiumEstimateSource = quoteImpliedVolatility !== null ? 'Groww quote-implied IV' : 'assumed IV';
+  const optionPremiumEstimates = underlyingSetup?.optionType && Number.isFinite(currentSpot?.price) &&
+    Number.isFinite(Number(strike)) && Number.isFinite(premiumEstimateVolatility) && premiumEstimateVolatility > 0
+    ? (() => {
+      try {
+        const modelCurrentPremium = estimateOptionPremium({
+          optionType,
+          strike: Number(strike),
+          underlyingPrice: currentSpot.price,
+          targetUnderlying: currentSpot.price,
+          expiryDate,
+          volatilityPercent: premiumEstimateVolatility,
+        }).currentPremium;
+        const currentPremiumSource = Number.isFinite(premiumValue) && premiumValue > 0
+          ? activePremiumOverride !== null ? 'manual premium' : 'Groww delayed quote'
+          : 'model estimate';
+        return [
+          {
+            label: 'Current premium',
+            underlying: currentSpot.price,
+            premium: Number.isFinite(premiumValue) && premiumValue > 0 ? premiumValue : modelCurrentPremium,
+            premiumSource: currentPremiumSource,
+          },
+          { label: 'Entry trigger', underlying: underlyingSetup.entry },
+          { label: 'Stop', underlying: underlyingSetup.stop },
+          { label: 'Target 1', underlying: underlyingSetup.target1 },
+          { label: 'Target 2', underlying: underlyingSetup.target2 },
+        ].filter((level) => Number.isFinite(level.underlying)).map((level) => ({
+          ...level,
+          premium: estimateOptionPremium({
+            optionType,
+            strike: Number(strike),
+            underlyingPrice: currentSpot.price,
+            targetUnderlying: level.underlying,
+            expiryDate,
+            volatilityPercent: premiumEstimateVolatility,
+          }).targetPremium,
+        }));
+      } catch {
+        return null;
+      }
+    })()
+    : null;
+  const entryPremiumEstimate = optionPremiumEstimates?.find((estimate) => estimate.label === 'Entry trigger');
+  const oneLotSummary = entryPremiumEstimate && Number.isFinite(lotSize) && lotSize > 0
+    ? [
+      {
+        label: 'Entry cost · 1 lot',
+        amount: entryPremiumEstimate.premium * lotSize,
+        kind: 'cost',
+      },
+      ...optionPremiumEstimates
+        .filter((estimate) => ['Stop', 'Target 1', 'Target 2'].includes(estimate.label))
+        .map((estimate) => ({
+          label: `${estimate.label} P/L · 1 lot`,
+          amount: (estimate.premium - entryPremiumEstimate.premium) * lotSize,
+          kind: estimate.label === 'Stop' ? 'risk' : 'return',
+        })),
+      {
+        label: 'Maximum premium loss · 1 lot',
+        amount: entryPremiumEstimate.premium * lotSize,
+        kind: 'max-risk',
+      },
+    ]
+    : null;
 
   return (
     <section id="panel-options" aria-labelledby="tab-options" className="scanner-panel options-panel" role="tabpanel">
       <div className="scanner-heading">
         <div>
           <h2>Indian index options</h2>
-          <p>Choose an index, expiry, strike, and CE/PE. Current index value and a nearby strike are loaded when available.</p>
+          <p>Start with the NIFTY underlying trend, then compare weekly calls and puts before opening a contract.</p>
         </div>
       </div>
       <div className="index-option-grid">
@@ -422,6 +683,165 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
           </button>
         ))}
       </div>
+      <section className="nifty-options-overview" aria-labelledby="nifty-options-chart-title">
+        <div className="nifty-chart-fullscreen-frame" ref={underlyingChartFrameRef}>
+        <div className="nifty-options-heading">
+          <div>
+            <h3 id="nifty-options-chart-title">{selectedIndex.name} underlying · {OPTION_TIMEFRAMES[analysisTimeframe].label} chart</h3>
+            <p>{currentSpot ? `${formatPrice(currentSpot.price)} · ${currentSpot.source}` : 'Loading underlying index data…'}</p>
+            {quoteUpdatedAt && <small className="nifty-quote-refresh-note">
+              Auto-refreshes every 30 seconds · updated {new Intl.DateTimeFormat('en-IN', {
+                hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Asia/Kolkata',
+              }).format(quoteUpdatedAt)} IST
+            </small>}
+          </div>
+          <div className="nifty-chart-heading-actions">
+            <span className="nifty-timeframe-badge">{OPTION_TIMEFRAMES[analysisTimeframe].label}</span>
+            <button
+              type="button"
+              className="nifty-fullscreen-button"
+              onClick={toggleUnderlyingChartFullscreen}
+              aria-pressed={chartFullscreen}
+            >
+              {chartFullscreen ? 'Exit fullscreen' : 'Fullscreen chart'}
+            </button>
+          </div>
+        </div>
+        <div className="nifty-chart-controls">
+          <div className="nifty-timeframe-control" role="group" aria-label="Underlying chart timeframe">
+            {Object.entries(OPTION_TIMEFRAMES).map(([timeframe, details]) => (
+              <button
+                type="button"
+                key={timeframe}
+                className={analysisTimeframe === timeframe ? 'selected' : ''}
+                aria-pressed={analysisTimeframe === timeframe}
+                onClick={() => setAnalysisTimeframe(timeframe)}
+              >
+                {details.label}
+              </button>
+            ))}
+          </div>
+          <div className="nifty-indicator-control" role="group" aria-label="Chart indicators">
+            <label><input type="checkbox" checked={showEMA} onChange={(event) => setShowEMA(event.target.checked)} /> EMA 9/21</label>
+            <label><input type="checkbox" checked={showVWAP} onChange={(event) => setShowVWAP(event.target.checked)} /> VWAP</label>
+            <label><input type="checkbox" checked={showVolume} onChange={(event) => setShowVolume(event.target.checked)} /> Volume</label>
+            <label><input type="checkbox" checked={showRSI} onChange={(event) => setShowRSI(event.target.checked)} /> RSI 14</label>
+            <label><input type="checkbox" checked={showSR} onChange={(event) => setShowSR(event.target.checked)} /> S/R levels</label>
+          </div>
+        </div>
+        {spotLoading && <p className="subtle-note" role="status">Loading completed {OPTION_TIMEFRAMES[analysisTimeframe].label} candles…</p>}
+        {spotError && <p className="options-error" role="alert">{spotError}</p>}
+        {underlyingCandles.length > 0 && (
+          <div
+            className="nifty-options-chart"
+            ref={underlyingChartContainerRef}
+            role="img"
+            aria-label={`${selectedIndex.name} ${OPTION_TIMEFRAMES[analysisTimeframe].label} chart with configurable indicators`}
+          />
+        )}
+        {underlyingSetup && (
+          <>
+            <div className="nifty-options-signal" aria-live="polite">
+              <div>
+                <span>Trend bias</span>
+                <strong>{underlyingSetup.optionType ? `${underlyingSetup.trend} · ${underlyingSetup.optionType}` : 'Sideways · no directional bias'}</strong>
+              </div>
+              <div>
+                <span>Entry status</span>
+                <strong>{underlyingSetup.signalStatus}</strong>
+              </div>
+              <div>
+                <span>Breakout trigger</span>
+                <strong>{Number.isFinite(underlyingSetup.entry)
+                  ? `${underlyingSetup.setupDirection === 'Long' ? 'Above' : 'Below'} ${formatPrice(underlyingSetup.entry)}`
+                  : 'Wait for a directional setup'}</strong>
+              </div>
+              <div><span>Stop reference</span><strong>{formatPrice(underlyingSetup.stop)}</strong></div>
+              <div><span>Stop risk · index points</span><strong>{formatPrice(underlyingSetup.stopDistance)}</strong></div>
+              <div><span>Target 1 reference</span><strong>{formatPrice(underlyingSetup.target1)}</strong></div>
+              <div><span>Target 2 reference</span><strong>{formatPrice(underlyingSetup.target2)}</strong></div>
+              <div><span>Reward / risk · T1 / T2</span><strong>{formatRewardRisk(underlyingSetup.entry, underlyingSetup.stop, underlyingSetup.target1)} / {formatRewardRisk(underlyingSetup.entry, underlyingSetup.stop, underlyingSetup.target2)}</strong></div>
+              <div><span>Stop method</span><strong>{underlyingSetup.stopMethod || '—'}</strong></div>
+            </div>
+            <div className="nifty-options-indicators">
+              <div><span>EMA 9</span><strong>{formatPrice(underlyingSetup.ema9)}</strong></div>
+              <div><span>EMA 21</span><strong>{formatPrice(underlyingSetup.ema21)}</strong></div>
+              <div><span>Session VWAP</span><strong>{underlyingSetup.vwapAvailable ? formatPrice(underlyingSetup.vwap) : 'Unavailable in feed'}</strong></div>
+              <div><span>RSI 14</span><strong>{Number.isFinite(underlyingSetup.rsi) ? underlyingSetup.rsi.toFixed(1) : '—'}</strong></div>
+            </div>
+            <p className="subtle-note">
+              Strategy: {underlyingSetup.strategy}. A direction is confirmed only when the completed candle breaks the prior candle and RSI supports the move{underlyingSetup.vwapAvailable ? ' with price on the correct side of VWAP' : ''}. This is a chart filter, not a profit guarantee.
+            </p>
+            <p className="nifty-level-explanation">
+              These references are NIFTY index points, not option-premium targets. The entry is the prior completed candle high for CE or low for PE. The stop uses nearby support/resistance when its distance is reasonable, otherwise a 1.5 ATR fallback; Target 1 uses the next opposing level at or beyond 1R, and Target 2 at or beyond 2R. Option premiums can move differently because of volatility and time decay.
+            </p>
+          </>
+        )}
+        </div>
+        {optionPremiumEstimates?.length > 0 && (
+          <div className="nifty-premium-estimates" aria-live="polite">
+            <div className="nifty-expiry-heading">
+              <h4>Indicative {optionType} premium levels · {formatExpiry(expiryDate)} · {formatPrice(Number(strike))}</h4>
+              <span>{premiumEstimateSource}: {premiumEstimateVolatility.toFixed(1)}%</span>
+            </div>
+            <div className="nifty-premium-estimate-grid">
+              {optionPremiumEstimates.map((estimate) => (
+                <div key={estimate.label}>
+                  <span>
+                    {estimate.label} · NIFTY {formatPrice(estimate.underlying)}
+                    {estimate.premiumSource ? ` · ${estimate.premiumSource}` : ''}
+                  </span>
+                  <strong>₹{formatPrice(estimate.premium)}</strong>
+                </div>
+              ))}
+            </div>
+            {oneLotSummary && (
+              <div className="nifty-one-lot-summary">
+                <h5>Estimated one-lot cost and P/L · {lotSize} units</h5>
+                <div className="nifty-one-lot-grid">
+                  {oneLotSummary.map((item) => (
+                    <div className={`nifty-one-lot-item ${item.kind === 'cost' || item.kind === 'max-risk' ? item.kind : item.amount < 0 ? 'loss' : 'profit'}`} key={item.label}>
+                      <span>{item.label}</span>
+                      <strong>
+                        {item.kind === 'cost' || item.kind === 'max-risk'
+                          ? `₹${formatPrice(item.amount)}`
+                          : `${item.amount < 0 ? '−' : '+'}₹${formatPrice(Math.abs(item.amount))}`}
+                      </strong>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+            <p className="subtle-note">Model estimates, not live option quotes. They use current spot, selected strike and expiry, and the indicated volatility; actual premiums vary with IV, spreads, and time decay.</p>
+            <p className="subtle-note">One-lot P/L is estimated premium change × {lotSize} units; maximum premium loss assumes the option expires worthless. Brokerage, taxes, and slippage are not included.</p>
+          </div>
+        )}
+        {selectedIndex.id === 'nifty' && (
+          <div className="nifty-expiry-table-wrap">
+            <div className="nifty-expiry-heading">
+              <h4>NIFTY weekly options · ATM {atmStrike ? formatPrice(atmStrike) : '—'}</h4>
+              <span>Trend bias: {underlyingSetup?.optionType || 'Neutral'}</span>
+            </div>
+            <div className="nifty-expiry-table-scroll">
+              <table className="nifty-expiry-table">
+                <thead>
+                  <tr><th scope="col">Expiry</th><th scope="col">Call</th><th scope="col">Put</th></tr>
+                </thead>
+                <tbody>
+                  {upcomingExpiries.map((date) => (
+                    <tr key={date}>
+                      <th scope="row">{formatExpiry(date)}</th>
+                      <td><a href={getExpiryContractUrl(date, 'CE')} target="_blank" rel="noreferrer">CE · {atmStrike ? formatPrice(atmStrike) : 'Open chain'}</a></td>
+                      <td><a href={getExpiryContractUrl(date, 'PE')} target="_blank" rel="noreferrer">PE · {atmStrike ? formatPrice(atmStrike) : 'Open chain'}</a></td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+            <p className="subtle-note">Weekly expiries follow the current Tuesday schedule. Exchange holidays can shift expiry; confirm the listed date and available strikes on Groww before placing an order.</p>
+          </div>
+        )}
+      </section>
       <div className="option-chain-info">
         <h3>{selectedIndex.name} option chain</h3>
         <p>Open the Groww chain to choose an available expiry and strike. Enter those values below; CE or PE can be selected automatically from the trend or overridden manually.</p>
@@ -430,11 +850,12 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
         </a>
         <p className="subtle-note">Current index value: {spotLoading ? 'loading…' : currentSpot ? `${formatPrice(currentSpot.price)} (${currentSpot.source})` : 'unavailable'}.</p>
         {spotError && <p className="options-error" role="status">{spotError}</p>}
-        <p className="subtle-note">The expiry defaults to the next scheduled monthly expiry and the strike to the nearest standard increment. Confirm contract availability and holiday-adjusted dates on Groww.</p>
+        <p className="subtle-note">The contract builder defaults to the next scheduled expiry and the nearest standard strike. Confirm contract availability and holiday-adjusted dates on Groww.</p>
       </div>
 
       <form className="option-analysis-form" onSubmit={analyzeOption}>
-        <h3>Build and analyze contract</h3>
+        <h3>Contract details (optional)</h3>
+        <p className="subtle-note">The chart setup and one-lot estimates above are automatic. Use this action to load detailed contract analysis, including Greeks and expiry scenarios.</p>
         <div className="option-contract-import">
           <label>
             Or paste an existing Groww contract URL
@@ -453,7 +874,7 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
           <label>
             Expiry
             <input type="date" value={expiryDate} onChange={(event) => setExpiryDate(event.target.value)} required />
-            <div className="option-quick-pills" role="group" aria-label="Quick monthly expiries">
+            <div className="option-quick-pills" role="group" aria-label={selectedIndex.id === 'nifty' ? 'Quick NIFTY weekly expiries' : 'Quick monthly expiries'}>
               {upcomingExpiries.map((date) => (
                 <button
                   type="button"
@@ -534,14 +955,7 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
             </button>
           ))}
         </fieldset>
-        <label>
-          Technical setup timeframe
-          <select value={analysisTimeframe} onChange={(event) => setAnalysisTimeframe(event.target.value)}>
-            {Object.entries(OPTION_TIMEFRAMES).map(([value, timeframe]) => (
-              <option value={value} key={value}>{timeframe.label}</option>
-            ))}
-          </select>
-        </label>
+        <p className="subtle-note">Underlying chart, technical references, and contract analysis use the selected {OPTION_TIMEFRAMES[analysisTimeframe].label} timeframe.</p>
         <label>
           Generated Groww contract URL
           <input type="url" value={generatedUrl} readOnly aria-describedby="option-url-help" />
@@ -602,7 +1016,7 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
           </a>
         )}
         <button className="scan-button" type="submit" disabled={loading || (spotLoading && !strike)}>
-          {loading ? 'Reading underlying chart…' : 'Analyze selected contract'}
+          {loading ? 'Analyzing contract details…' : 'Analyze contract details'}
         </button>
         {builderError && !spotLoading && <p className="options-error" role="status">{builderError}</p>}
         {error && <p className="options-error" role="alert">{error}</p>}
@@ -678,7 +1092,11 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, yahooApiB
                   <strong>{analysis.setup.aligned ? 'Aligned' : 'Not aligned — wait'}</strong>
                 </div>
                 <div>
-                  <span>Entry trigger (index · {analysis.timeframe})</span>
+                  <span>Chart entry status</span>
+                  <strong>{analysis.setup.signalStatus}</strong>
+                </div>
+                <div>
+                  <span>Entry trigger (previous candle · {analysis.timeframe})</span>
                   <strong>{analysis.setup.setupDirection === 'Short' ? 'Below' : 'Above'} {formatPrice(analysis.setup.entry)}</strong>
                 </div>
                 <div><span>Stop reference (index)</span><strong>{formatPrice(analysis.setup.stop)}</strong></div>

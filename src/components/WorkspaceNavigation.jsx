@@ -31,9 +31,14 @@ export function WorkspaceSidebar({ activeTab, onNavigate, stock }) {
         ))}
       </nav>
       <div className="sidebar-stock">
-        <span>Selected instrument</span>
+        <span>{stock.isOptionsUnderlying ? 'Selected index' : 'Selected instrument'}</span>
         <strong>{stock.symbol}</strong>
         <small>{stock.instrument_name || stock.exchange}</small>
+        {stock.isOptionsUnderlying && (
+          <small className="sidebar-stock-price">
+            {Number.isFinite(stock.price) ? `₹${stock.price.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` : 'Loading current value…'}
+          </small>
+        )}
       </div>
     </aside>
   );
