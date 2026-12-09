@@ -21,8 +21,14 @@ import { INDIAN_INDICES } from '../lib/indices.js';
 import { backtestSignals } from '../lib/backtest.js';
 import { calculateEMA, calculateRSI, calculateVWAP, getTrend } from '../lib/indicators.js';
 import { findSupportResistance } from '../lib/levels.js';
+import {
+  addOptionEntryReport,
+  createOptionEntryReport,
+  serializeOptionEntryReports,
+} from '../lib/optionEntryReports.js';
 
 const OPTION_INDICES = INDIAN_INDICES;
+const OPTION_ENTRY_REPORTS_STORAGE_KEY = 'techstock-option-entry-reports';
 const OPTION_TIMEFRAMES = {
   '1min': { label: '1 minute', interval: '1m', range: '7d' },
   '5min': { label: '5 minutes', interval: '5m', range: '1mo' },
@@ -30,6 +36,24 @@ const OPTION_TIMEFRAMES = {
   '1h': { label: '1 hour', interval: '60m', range: '1mo' },
   '1day': { label: 'Daily', interval: '1d', range: '6mo' },
 };
+
+function loadOptionEntryReports(storageKey) {
+  try {
+    const saved = window.localStorage.getItem(storageKey);
+    if (!saved) return { reports: [], error: '' };
+    const reports = JSON.parse(saved);
+    if (!Array.isArray(reports) || reports.some((report) => !report || typeof report.id !== 'string')) {
+      throw new Error('Saved option entry reports have an invalid format.');
+    }
+    return { reports, error: '' };
+  } catch (loadError) {
+    console.error('Unable to load saved option entry reports.', loadError);
+    return {
+      reports: [],
+      error: `Unable to load saved option entry reports: ${loadError.message || 'invalid report data.'}`,
+    };
+  }
+}
 
 function formatPrice(price) {
   return Number.isFinite(price)
@@ -71,7 +95,14 @@ function formatUnderlyingMove(value, baseline) {
   return `${sign}${formatPrice(difference)} pts (${sign}${percent.toFixed(2)}%)`;
 }
 
-export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderlyingQuote, yahooApiBaseUrl }) {
+export default function OptionsPanel({
+  selectedIndexId,
+  onSelectIndex,
+  onUnderlyingQuote,
+  onEntryStatus,
+  userId = 'guest',
+  yahooApiBaseUrl,
+}) {
   const [expiryDate, setExpiryDate] = useState(() => getNextScheduledExpiryDate('nifty'));
   const [strike, setStrike] = useState('');
   const [optionType, setOptionType] = useState('CE');
@@ -100,6 +131,10 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
   const [spotLoading, setSpotLoading] = useState(true);
   const [spotError, setSpotError] = useState('');
   const [analysis, setAnalysis] = useState(null);
+  const reportStorageKey = `${OPTION_ENTRY_REPORTS_STORAGE_KEY}:${userId}`;
+  const [entryReportState, setEntryReportState] = useState(() => loadOptionEntryReports(reportStorageKey));
+  const entryReportsRef = useRef(entryReportState.reports);
+  const [reportMessage, setReportMessage] = useState('');
   const [backtestResult, setBacktestResult] = useState(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
   const [backtestError, setBacktestError] = useState('');
@@ -322,15 +357,72 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
     return () => controller.abort();
   }, [generatedUrl, quoteRefreshKey, yahooApiBaseUrl]);
 
+  function saveConfirmedOptionEntry(contract, setup, underlyingPrice, candleDate) {
+    const reportIndex = OPTION_INDICES.find((index) => index.id === contract.indexId) || selectedIndex;
+    const report = createOptionEntryReport({
+      contract,
+      indexName: reportIndex.name,
+      setup,
+      underlyingPrice,
+      timeframe: analysisTimeframe,
+      candleDate,
+    });
+    const nextReports = addOptionEntryReport(entryReportsRef.current, report);
+    if (nextReports === entryReportsRef.current) {
+      setReportMessage(`This ${contract.symbol} confirmation is already in the report.`);
+      return;
+    }
+
+    try {
+      window.localStorage.setItem(reportStorageKey, JSON.stringify(nextReports));
+    } catch (saveError) {
+      console.error('Unable to save confirmed option entry report.', saveError);
+      setEntryReportState((current) => ({
+        ...current,
+        error: `Unable to save confirmed option entry report: ${saveError.message || 'storage is unavailable.'}`,
+      }));
+      return;
+    }
+
+    entryReportsRef.current = nextReports;
+    setEntryReportState({ reports: nextReports, error: '' });
+    setReportMessage(`Saved confirmed entry for ${contract.symbol}.`);
+  }
+
+  function downloadOptionEntryReports() {
+    try {
+      const blob = new Blob(
+        [serializeOptionEntryReports(entryReportState.reports)],
+        { type: 'application/json;charset=utf-8' },
+      );
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `confirmed-option-entry-reports-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (downloadError) {
+      console.error('Unable to export confirmed option entry reports.', downloadError);
+      setEntryReportState((current) => ({
+        ...current,
+        error: `Unable to export option entry reports: ${downloadError.message || 'download failed.'}`,
+      }));
+    }
+  }
+
   async function analyzeContract(url) {
     setLoading(true);
     setError('');
     setAnalysis(null);
     try {
       let contract = parseGrowwOptionUrl(url);
+      onEntryStatus?.({ contract, status: 'Analyzing', timeframe: analysisTimeframe });
       onSelectIndex(contract.indexId);
       if (getOptionExpiryStatus(contract.expiryDate) === 'expired') {
         setAnalysis({ contract, expired: true });
+        onEntryStatus?.({ contract, status: 'Expired', timeframe: analysisTimeframe });
         return;
       }
 
@@ -369,6 +461,19 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
       const metaPrice = Number(result?.meta?.regularMarketPrice);
       const candlePrice = candles.at(-1).close;
       const underlyingPrice = Number.isFinite(metaPrice) && metaPrice > 0 ? metaPrice : candlePrice;
+      const timeZone = result.meta?.exchangeTimezoneName || 'Asia/Kolkata';
+      const candleDate = formatCandleDate(candles.at(-1).time, timeZone, analysisTimeframe);
+      onEntryStatus?.({
+        contract,
+        status: setup.signalStatus,
+        setupDirection: setup.setupDirection,
+        timeframe: analysisTimeframe,
+        candleTime: setup.candleTime,
+        setup,
+      });
+      if (setup.signalStatus === 'Confirmed') {
+        saveConfirmedOptionEntry(contract, setup, underlyingPrice, candleDate);
+      }
       setCurrentSpot({
         price: underlyingPrice,
         source: Number.isFinite(metaPrice) && metaPrice > 0
@@ -380,11 +485,7 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
         setup,
         expired: false,
         underlyingPrice,
-        candleDate: formatCandleDate(
-          candles.at(-1).time,
-          result.meta?.exchangeTimezoneName || 'Asia/Kolkata',
-          analysisTimeframe,
-        ),
+        candleDate,
         timeframe: selectedTimeframe.label,
       });
     } catch (analysisError) {
@@ -1025,12 +1126,13 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
       <section className="option-backtest" aria-labelledby="option-backtest-title">
         <h3 id="option-backtest-title">Historical option-direction backtest</h3>
         <p className="subtle-note">
-          Runs the existing entry/exit strategy on historical {selectedIndex.name} candles for the selected timeframe.
-          CE/PE and levels are derived from the underlying. This is a points-based proxy, not historical option-premium or option-P&amp;L data.
+          Runs the selected strategy on historical {selectedIndex.name} candles. The EMA/VWAP/RSI choice matches the chart setup;
+          signals use completed candles and simulated entries use the next candle open. Results are index-point proxies, not option-premium or option-P&amp;L data.
         </p>
         <label>
           Backtest strategy
           <select value={backtestStrategy} onChange={(event) => setBacktestStrategy(event.target.value)}>
+            <option value="options-trend">EMA 9/21 + VWAP/RSI breakout (chart setup)</option>
             <option value="support-resistance">Support &amp; resistance</option>
             <option value="price-action">FVG &amp; order-block confluence</option>
             <option value="liquidity-sweep">Liquidity sweep + structure shift</option>
@@ -1050,7 +1152,8 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
               <div className="option-scenario-table" role="table" aria-label="Historical underlying backtest trades">
                 <div className="option-backtest-row option-backtest-header" role="row">
                   <span role="columnheader">Side</span>
-                  <span role="columnheader">Entry point</span>
+                  {backtestResult.strategy === 'options-trend' && <span role="columnheader">Signal trigger</span>}
+                  <span role="columnheader">Entry (next open)</span>
                   <span role="columnheader">Stop</span>
                   <span role="columnheader">Target 1</span>
                   <span role="columnheader">Exit point</span>
@@ -1059,6 +1162,9 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
                 {backtestResult.trades.map((trade) => (
                   <div className="option-backtest-row" role="row" key={`${trade.entryTime}-${trade.exitTime}`}>
                     <span role="cell">{trade.direction === 'Long' ? 'CE' : 'PE'} · {trade.outcome}</span>
+                    {backtestResult.strategy === 'options-trend' && (
+                      <span role="cell">{formatPrice(trade.triggerPrice)}</span>
+                    )}
                     <span role="cell">{formatCandleDate(trade.entryTime, backtestResult.timeZone, analysisTimeframe)} · {formatPrice(trade.entryPrice)}</span>
                     <span role="cell">{formatPrice(trade.stopPrice)}</span>
                     <span role="cell">{formatPrice(trade.target1Price)}</span>
@@ -1237,6 +1343,57 @@ export default function OptionsPanel({ selectedIndexId, onSelectIndex, onUnderly
             )}
         </section>
       )}
+
+      <section className="option-backtest" aria-labelledby="confirmed-option-reports-title">
+        <div className="scanner-heading">
+          <div>
+            <h3 id="confirmed-option-reports-title">Confirmed option entry reports</h3>
+            <p className="subtle-note">
+              Saved in this browser for this user. Export JSON to download or back up these chart confirmations.
+            </p>
+          </div>
+          <button
+            type="button"
+            className="secondary-button"
+            onClick={downloadOptionEntryReports}
+            disabled={!entryReportState.reports.length}
+          >
+            Export JSON
+          </button>
+        </div>
+        {entryReportState.error && <p className="options-error" role="alert">{entryReportState.error}</p>}
+        {reportMessage && <p className="history-message" role="status">{reportMessage}</p>}
+        {entryReportState.reports.length ? (
+          <div className="option-entry-report-list" aria-label="Saved confirmed option entries">
+            {entryReportState.reports.map((report) => (
+              <article className="option-entry-report-card" key={report.id}>
+                <header>
+                  <strong>{report.contractSymbol}</strong>
+                  <time dateTime={report.confirmedAt}>
+                    {report.confirmedAt ? new Date(report.confirmedAt).toLocaleString() : 'Saved entry'}
+                  </time>
+                </header>
+                <div className="option-entry-report-details">
+                  <div><span>Direction · timeframe</span><strong>{report.direction || '—'} · {report.timeframe || '—'}</strong></div>
+                  <div><span>Index value</span><strong>{formatPrice(report.underlyingPrice)}</strong></div>
+                  <div>
+                    <span>Entry trigger (index)</span>
+                    <strong>{report.direction === 'Short' ? 'Below' : 'Above'} {formatPrice(report.entryTrigger)}</strong>
+                  </div>
+                  <div><span>Stop (index)</span><strong>{formatPrice(report.stop)}</strong></div>
+                  <div><span>Target 1 (index)</span><strong>{formatPrice(report.target1)}</strong></div>
+                  <div><span>Target 2 (index)</span><strong>{formatPrice(report.target2)}</strong></div>
+                </div>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <p className="history-empty">No confirmed option entries have been saved yet. Reports are added when contract analysis confirms an entry.</p>
+        )}
+        <p className="subtle-note">
+          These reports record technical signals only; they do not represent placed orders or verified fills. Entry, stop, and target levels are index references.
+        </p>
+      </section>
     </section>
   );
 }

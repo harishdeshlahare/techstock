@@ -18,7 +18,7 @@ The APK contains the frontend only. Vite's development proxy and the local paper
 
 The interface includes responsive controls, touch-sized mobile actions, safe-area padding, and Dark, Light, and Ocean themes. Theme preference is stored on the device.
 
-The app opens with a demo login screen. Demo credentials are `hd` / `hd`. This client-side check is only a UI gate; it does not protect data or replace server-side authentication.
+When Supabase is configured, the app uses invited Supabase email/password accounts. The temporary demo login (`hd` / `hd`) also remains available and opens the stock/equity tabs, Index options, and Forex & Crypto; this client-side demo is not secure authentication and should not be used to protect private data. Paper portfolios, watchlists, and trade history are stored locally in the browser and namespaced per signed-in user; they are not synchronized between devices.
 
 The chart includes EMA 9/21, intraday session VWAP, pivot-based support/resistance levels, exchange-timezone labels, closed-candle signals, and higher-timeframe context. Directional component scores are heuristics, not win probabilities. The illustrative calculator uses structural stop/target levels with an ATR fallback, and supports capital- or risk-based share sizing plus user-entered brokerage and slippage assumptions; it does not estimate taxes.
 
@@ -30,7 +30,9 @@ The per-stock Trade report summarizes saved outcomes, P&L, R multiples, holding 
 
 The Intraday ideas tab scans a curated liquid-stock universe with Yahoo daily candles for average share volume, relative volume from completed candles, ATR%, directional RSI/trend, and proximity to support/resistance. The scan is a shortlist only: volume is not time-of-day adjusted, so confirm candidates on the intraday chart before acting. Exchange open/closed status uses local session hours and weekdays; it does not include exchange holidays.
 
-Search for `NIFTY`, `Bank Nifty`, or `Sensex` in the India market to open their Yahoo Finance index charts and add them to your watchlist. Add searched stocks to the Intraday ideas list with the `+ Intraday list` action; custom symbols persist in this browser and can be removed from the scanner tab. The Index options tab supports Groww NIFTY, NIFTY BANK, and SENSEX chains, loads the current underlying index quote where available, and suggests a nearby strike and next scheduled monthly expiry. Contract symbols use Groww's two-digit year/month format; the displayed expiry is calculated for that index and month, so an older symbol such as `BANKNIFTY24NOV63100CE` resolves to its November 2024 expiry rather than a 2026 date. Confirm holiday-adjusted dates and contract availability on Groww. Paste an existing Groww contract URL to select that exact contract, or build one by choosing a scheduled monthly expiry and strike. The option premium is fetched for the selected symbol from Groww's delayed quote endpoint and can be manually overridden; refresh to request the latest available quote. Lot counts from 1 to 10 convert to units using the configured lot sizes (NIFTY 65, NIFTY BANK 30, SENSEX 20); verify current lot size with Groww. Select a daily, hourly, or 1/5/15-minute timeframe for underlying index technical levels; the levels are calculated from closed candles of that interval. Option expiry payoff scenarios use the current or overridden premium and quantity; they show expiry-only intrinsic value, not projected pre-expiry option prices, and exclude costs. Expired contracts do not show stale setups. Groww quotes are delayed unless logged in to Groww.
+Search for `NIFTY`, `Bank Nifty`, or `Sensex` in the India market to open their Yahoo Finance index charts and add them to your watchlist. Add searched stocks to the Intraday ideas list with the `+ Intraday list` action; custom symbols persist in this browser and can be removed from the scanner tab. The Index options tab supports Groww NIFTY, NIFTY BANK, and SENSEX chains, loads the current underlying index quote where available, and suggests a nearby strike and next scheduled monthly expiry. Contract symbols use Groww's two-digit year/month format; the displayed expiry is calculated for that index and month, so an older symbol such as `BANKNIFTY24NOV63100CE` resolves to its November 2024 expiry rather than a 2026 date. Confirm holiday-adjusted dates and contract availability on Groww. Paste an existing Groww contract URL to select that exact contract, or build one by choosing a scheduled monthly expiry and strike. The option premium is fetched for the selected symbol from Groww's delayed quote endpoint and can be manually overridden; refresh to request the latest available quote. Lot counts from 1 to 10 convert to units using the configured lot sizes (NIFTY 65, NIFTY BANK 30, SENSEX 20); verify current lot size with Groww. Select a daily, hourly, or 1/5/15-minute timeframe for underlying index technical levels; the levels are calculated from closed candles of that interval. Confirmed option contract entries are saved in browser storage per user and can be exported from the Options tab as JSON; this is a chart-signal record, not an order or fill. Option expiry payoff scenarios use the current or overridden premium and quantity; they show expiry-only intrinsic value, not projected pre-expiry option prices, and exclude costs. Expired contracts do not show stale setups. Groww quotes are delayed unless logged in to Groww.
+
+The **Alerts** tab keeps confirmed stock and options setups in an in-app inbox, with stock/options filters, an unread-only filter, mark-read, and delete actions. Alerts are deduplicated by signal candle and saved in browser storage per user; they are not synchronized between devices. Browser pop-up notifications remain optional and require notification permission.
 
 ## Development
 
@@ -39,6 +41,25 @@ Run `npm run dev` and open the local Vite URL. Keep the dev server running while
 ## Deployment
 
 The Vercel deployment uses a same-origin rewrite for `/api/yahoo/*` requests, forwarding them to `https://query1.finance.yahoo.com/*` while preserving the query string. The rewrite is configured in `vercel.json`. Other static hosts must configure an equivalent reverse proxy; a static build alone does not include one.
+
+## Authentication and tab access
+
+With Supabase configured, the app uses Supabase Auth and a row-level-security protected `user_profiles` table. Regular users always have **Overview** and **Alerts** access; admins see all workspace tabs and an additional **User access** page where they can grant or remove other individual tabs. The temporary `hd` / `hd` demo login remains available as a local-only, insecure fallback.
+
+1. Create a Supabase project on its Free plan and run [`supabase/schema.sql`](./supabase/schema.sql) in the Supabase SQL Editor.
+2. In Supabase Authentication settings, disable public sign-ups and set the Site URL plus local/deployed redirect URLs. Invite users from the Supabase dashboard; their profile is created automatically with Overview-only access.
+3. Invite your own email, then promote that profile to admin in the SQL Editor:
+
+   ```sql
+   update public.user_profiles
+   set role = 'admin'
+   where lower(email) = lower('your-email@example.com');
+   ```
+
+4. Copy `.env.example` to `.env.local` for local development and enter the project's URL and publishable/anon key. Add the same `VITE_SUPABASE_URL` and `VITE_SUPABASE_ANON_KEY` as Vercel environment variables, then redeploy. These public client values are not service credentials.
+5. Sign in with the invited account. An admin can open **User access** and choose tabs for each invited user. Overview is always available.
+
+Never put a Supabase `service_role` key in frontend code or a `VITE_` variable. The browser only gets the publishable/anon key; database row-level security controls profile reads and permission updates. Tab hiding is a UI access rule, not a substitute for server-side authorization on any future private API or data. Vercel Hobby and Supabase Free can keep a small student project at no hosting cost within their current quotas and terms; limits, email delivery, and inactivity policies can change, so check the provider dashboards before launch. The app does not sync browser-stored trading data to Supabase.
 
 Paper trading stores separate US and India accounts in this browser. Each market has its own starting cash, positions, and simulated orders. The accounts are not shared across browsers or devices and are not stored in the Render backend.
 

@@ -8,9 +8,14 @@ import {
   getPositionRiskStatus,
 } from '../lib/paperTrading.js';
 
-function readLocalPortfolio(market) {
+function getRiskLimitsStorageKey(market, userId) {
+  const account = market === 'India' ? 'india' : 'us';
+  return `techstock-paper-risk-limits-${userId}-${account}`;
+}
+
+function readLocalPortfolio(market, userId) {
   try {
-    const saved = window.localStorage.getItem(getPaperAccountStorageKey(market));
+    const saved = window.localStorage.getItem(getPaperAccountStorageKey(market, userId));
     if (!saved) return { portfolio: createPaperPortfolio(), error: '' };
     const portfolio = JSON.parse(saved);
     if (!portfolio || !Number.isFinite(Number(portfolio.startingCash)) ||
@@ -27,18 +32,18 @@ function readLocalPortfolio(market) {
   }
 }
 
-function saveLocalPortfolio(market, portfolio) {
+function saveLocalPortfolio(market, userId, portfolio) {
   try {
-    window.localStorage.setItem(getPaperAccountStorageKey(market), JSON.stringify(portfolio));
+    window.localStorage.setItem(getPaperAccountStorageKey(market, userId), JSON.stringify(portfolio));
   } catch (error) {
     console.error(`Unable to save the ${market} paper-trading account:`, error);
     throw new Error(`Unable to save the ${market} paper account in this browser: ${error.message}`);
   }
 }
 
-function readRiskLimits(market) {
+function readRiskLimits(market, userId) {
   try {
-    const key = `techstock-paper-risk-limits-${market === 'India' ? 'india' : 'us'}`;
+    const key = getRiskLimitsStorageKey(market, userId);
     const saved = window.localStorage.getItem(key);
     const parsed = saved ? JSON.parse(saved) : {};
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
@@ -69,12 +74,13 @@ export default function PaperTradingPanel({
   currentPrice,
   market = 'United States',
   yahooApiBaseUrl = '',
+  userId = 'guest',
 }) {
-  const [initialAccount] = useState(() => readLocalPortfolio(market));
+  const [initialAccount] = useState(() => readLocalPortfolio(market, userId));
   const [portfolio, setPortfolio] = useState(initialAccount.portfolio);
   const [accountLoadError, setAccountLoadError] = useState(initialAccount.error);
   const [marketQuoteState, setMarketQuoteState] = useState({ symbolsKey: '', prices: {}, errors: {} });
-  const [riskLimits, setRiskLimits] = useState(() => readRiskLimits(market));
+  const [riskLimits, setRiskLimits] = useState(() => readRiskLimits(market, userId));
   const [startingCashSetting, setStartingCashSetting] = useState(String(initialAccount.portfolio.startingCash));
   const [symbol, setSymbol] = useState(stock?.symbol || '');
   const [side, setSide] = useState('buy');
@@ -99,7 +105,7 @@ export default function PaperTradingPanel({
     setLoading(true);
     setError('');
     try {
-      const account = readLocalPortfolio(market);
+      const account = readLocalPortfolio(market, userId);
       setPortfolio(account.portfolio);
       setStartingCashSetting(String(account.portfolio.startingCash));
       setAccountLoadError(account.error);
@@ -116,7 +122,7 @@ export default function PaperTradingPanel({
     try {
       if (accountLoadError) throw new Error(accountLoadError);
       const updatedPortfolio = executePaperOrder(portfolio, order);
-      saveLocalPortfolio(market, updatedPortfolio);
+      saveLocalPortfolio(market, userId, updatedPortfolio);
       setPortfolio(updatedPortfolio);
       setMessage(`${order.side === 'buy' ? 'Bought' : 'Sold'} ${order.quantity} ${order.symbol.toUpperCase()} at ${formatMoney(order.price, currency)} (simulated).`);
     } catch (requestError) {
@@ -168,7 +174,7 @@ export default function PaperTradingPanel({
     try {
       if (accountLoadError) throw new Error(accountLoadError);
       const newPortfolio = createPaperPortfolio(Number(startingCashSetting));
-      saveLocalPortfolio(market, newPortfolio);
+      saveLocalPortfolio(market, userId, newPortfolio);
       setPortfolio(newPortfolio);
       setMessage(`Paper account reset to ${formatMoney(newPortfolio.startingCash, currency)}.`);
     } catch (requestError) {
@@ -194,12 +200,12 @@ export default function PaperTradingPanel({
 
   useEffect(() => {
     try {
-      const key = `techstock-paper-risk-limits-${market === 'India' ? 'india' : 'us'}`;
+      const key = getRiskLimitsStorageKey(market, userId);
       window.localStorage.setItem(key, JSON.stringify(riskLimits));
     } catch (error) {
       console.error(`Unable to save ${market} paper-trading risk limits:`, error);
     }
-  }, [riskLimits, market]);
+  }, [riskLimits, market, userId]);
 
   useEffect(() => {
     if (!positionSymbols) return undefined;

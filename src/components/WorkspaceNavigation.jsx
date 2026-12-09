@@ -1,23 +1,21 @@
-const PAGES = [
-  ['home', 'Overview', '⌂'],
-  ['chart', 'Chart & analysis', '⌁'],
-  ['ideas', 'Intraday ideas', '◈'],
-  ['report', 'Trade report', '▤'],
-  ['history', 'Stock history', '◷'],
-  ['paper', 'Paper trading', '↗'],
-  ['options', 'Index options', '◇'],
-  ['forex-crypto', 'Forex & Crypto', '¤'],
-];
+import { getVisibleWorkspacePages } from '../lib/workspacePages.js';
 
-export function WorkspaceSidebar({ activeTab, onNavigate, stock }) {
+function UnreadAlertBadge({ count }) {
+  if (!count) return null;
+  const label = count > 99 ? '99+' : count;
+  return <span className="workspace-alert-badge" aria-label={`${count} unread alerts`}>{label}</span>;
+}
+
+export function WorkspaceSidebar({ activeTab, onNavigate, stock, allowedTabs, isAdmin, unreadAlertsCount = 0 }) {
+  const pages = getVisibleWorkspacePages(allowedTabs, isAdmin);
   return (
     <aside className="dashboard-sidebar" aria-label="Dashboard navigation">
       <div className="sidebar-brand">
-        <span className="brand-mark" aria-hidden="true">T</span>
+        <img className="brand-mark" src="/techstock-icon.png" alt="" />
         <span>Workspace</span>
       </div>
       <nav className="sidebar-links" aria-label="Primary">
-        {PAGES.map(([page, label, icon]) => (
+        {pages.map(([page, label, icon]) => (
           <button
             type="button"
             key={page}
@@ -27,6 +25,7 @@ export function WorkspaceSidebar({ activeTab, onNavigate, stock }) {
           >
             <span aria-hidden="true">{icon}</span>
             {label}
+            {page === 'alerts' && <UnreadAlertBadge count={unreadAlertsCount} />}
           </button>
         ))}
       </nav>
@@ -44,20 +43,22 @@ export function WorkspaceSidebar({ activeTab, onNavigate, stock }) {
   );
 }
 
-export function WorkspaceTabs({ activeTab, onNavigate }) {
+export function WorkspaceTabs({ activeTab, onNavigate, allowedTabs, isAdmin, unreadAlertsCount = 0 }) {
+  const pages = getVisibleWorkspacePages(allowedTabs, isAdmin);
+
   function handleKeyDown(event) {
     if (!['ArrowLeft', 'ArrowRight'].includes(event.key)) return;
     event.preventDefault();
-    const currentIndex = PAGES.findIndex(([page]) => page === activeTab);
+    const currentIndex = pages.findIndex(([page]) => page === activeTab);
     const offset = event.key === 'ArrowRight' ? 1 : -1;
-    const next = PAGES[(currentIndex + offset + PAGES.length) % PAGES.length][0];
+    const next = pages[(currentIndex + offset + pages.length) % pages.length][0];
     onNavigate(next);
     document.getElementById(`tab-${next}`)?.focus();
   }
 
   return (
     <div className="workspace-tabs" role="tablist" aria-label="Stock workspace" onKeyDown={handleKeyDown}>
-      {PAGES.map(([page, label, icon]) => (
+      {pages.map(([page, label, icon]) => (
         <button
           id={`tab-${page}`}
           type="button"
@@ -71,7 +72,8 @@ export function WorkspaceTabs({ activeTab, onNavigate }) {
         >
           <span className="workspace-tab-icon" aria-hidden="true">{icon}</span>
           <span className="workspace-tab-label">{label}</span>
-          <span className="workspace-tab-short">{page === 'home' ? 'Home' : page === 'chart' ? 'Chart' : page === 'ideas' ? 'Ideas' : page === 'report' ? 'Report' : page === 'history' ? 'History' : page === 'paper' ? 'Paper' : page === 'options' ? 'Options' : 'Forex'}</span>
+          <span className="workspace-tab-short">{page === 'home' ? 'Home' : page === 'alerts' ? 'Alerts' : page === 'chart' ? 'Chart' : page === 'ideas' ? 'Ideas' : page === 'report' ? 'Report' : page === 'history' ? 'History' : page === 'paper' ? 'Paper' : page === 'options' ? 'Options' : page === 'forex-crypto' ? 'Forex' : 'Admin'}</span>
+          {page === 'alerts' && <UnreadAlertBadge count={unreadAlertsCount} />}
         </button>
       ))}
     </div>

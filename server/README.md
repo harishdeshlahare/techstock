@@ -25,7 +25,7 @@ A production Indian option chain needs a broker or exchange API with the require
 - `POST /api/alerts/evaluate` — fetch current quotes and return newly triggered alerts.
 - `DELETE /api/alerts/:id` — delete an alert.
 
-Only price alerts are supported. The evaluation route is intended to be polled by a trusted client; `crosses` requires two price samples. Notifications are returned in the API response; push/email/Telegram delivery is not implemented.
+Only price alerts are supported by these API routes. The evaluation route is intended to be polled by a trusted client; `crosses` requires two price samples. Notifications are returned in the API response; server-side push/email/Telegram delivery is not implemented. The web app separately supports browser notifications for newly confirmed selected stock and option chart entries while the app is open; users must enable browser permission in Settings.
 
 ## Paper trading
 

@@ -649,6 +649,44 @@ describe('market-data utilities', () => {
     expect(multiSymbolBacktest.trades.every((trade) => ['AAA', 'BBB'].includes(trade.symbol))).toBe(true);
   });
 
+  it('backtests the options chart setup using confirmed signals and next-candle entries', () => {
+    const candles = [];
+    let previousClose = 100;
+    for (let index = 0; index < 120; index += 1) {
+      const open = previousClose;
+      const close = open + (index % 3 === 2 ? -0.45 : 0.35);
+      candles.push({
+        time: Date.UTC(2026, 0, 1) / 1000 + index * 900,
+        open,
+        high: Math.max(open, close) + 0.1,
+        low: Math.min(open, close) - 0.1,
+        close,
+        volume: 1000,
+      });
+      previousClose = close;
+    }
+
+    const signalCandles = candles.slice(0, 23);
+    expect(buildNiftyTrendSetup(signalCandles, {
+      interval: '15min',
+      timeZone: 'Asia/Kolkata',
+    })).toMatchObject({ optionType: 'CE', entryConfirmed: true });
+
+    const result = backtestSignals(candles, {
+      interval: '15min',
+      strategy: 'options-trend',
+      timeZone: 'Asia/Kolkata',
+    });
+
+    expect(result.numberOfTrades).toBeGreaterThan(0);
+    expect(result.trades[0]).toMatchObject({
+      direction: 'Long',
+      triggerPrice: candles[21].high,
+      entryTime: candles[23].time,
+      entryPrice: candles[22].close,
+    });
+  });
+
   it('parses Yahoo candles and excludes the unfinished daily candle', () => {
     const today = Date.UTC(2026, 10, 9) / 1000;
     const result = {
@@ -748,6 +786,7 @@ describe('market-data utilities', () => {
 describe('paper-trading calculations', () => {
   it('uses separate storage keys and ledgers for US and India', () => {
     expect(getPaperAccountStorageKey('India')).not.toBe(getPaperAccountStorageKey('United States'));
+    expect(getPaperAccountStorageKey('India', 'user-a')).not.toBe(getPaperAccountStorageKey('India', 'user-b'));
     const us = createPaperPortfolio();
     const india = createPaperPortfolio();
     const boughtIndia = executePaperOrder(india, { symbol: 'TCS', side: 'buy', quantity: 2, price: 100 });

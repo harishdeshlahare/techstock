@@ -1,4 +1,4 @@
-import { calculateATR, calculateEMA } from './indicators.js';
+import { calculateATR, calculateEMA, calculateRSI, calculateVWAP } from './indicators.js';
 import { buildLiquiditySweepTradeLevels, buildTradeLevels, findSupportResistance } from './levels.js';
 import { evaluateEntrySignals, getSignalLevelLookback } from './signalRules.js';
 import { getPriceActionContext } from './priceAction.js';
@@ -53,6 +53,40 @@ function getExecutionCost(price, shares, costs) {
   return costs.brokeragePerOrder + Math.abs(price) * costs.slippageRate * shares;
 }
 
+function getLatestValuesByCandle(candles, points) {
+  const valuesByTime = new Map(points.map(({ time, value }) => [time, value]));
+  let latestValue;
+  return new Map(candles.map((candle) => {
+    if (valuesByTime.has(candle.time)) latestValue = valuesByTime.get(candle.time);
+    return [candle.time, latestValue];
+  }));
+}
+
+function evaluateOptionsTrendSignal({ candles, index, ema9, ema21, rsi, vwap }) {
+  const candle = candles[index];
+  const previousCandle = candles[index - 1];
+  if (!candle || !previousCandle || !Number.isFinite(candle.close)) {
+    return { longSignal: false, shortSignal: false };
+  }
+
+  const bullishTrend = ema9 > ema21 && candle.close >= ema21;
+  const bearishTrend = ema9 < ema21 && candle.close <= ema21;
+  const longSignal = bullishTrend &&
+    candle.close > previousCandle.high &&
+    (!Number.isFinite(vwap) || candle.close > vwap) &&
+    Number.isFinite(rsi) && rsi >= 50 && rsi < 70;
+  const shortSignal = bearishTrend &&
+    candle.close < previousCandle.low &&
+    (!Number.isFinite(vwap) || candle.close < vwap) &&
+    Number.isFinite(rsi) && rsi <= 50 && rsi > 30;
+
+  return {
+    longSignal,
+    shortSignal,
+    triggerPrice: longSignal ? previousCandle.high : shortSignal ? previousCandle.low : null,
+  };
+}
+
 function simulate(candles, startIndex, endIndex, indicators, interval, timeZone, strategy, levelLookback, costs) {
   const trades = [];
   let nextAvailableIndex = startIndex;
@@ -66,21 +100,30 @@ function simulate(candles, startIndex, endIndex, indicators, interval, timeZone,
     const fast = indicators.fast.get(candle.time);
     const slow = indicators.slow.get(candle.time);
     if (![atr, fast, slow].every(Number.isFinite) || atr <= 0) continue;
-    const signal = evaluateEntrySignals({
-      candles,
-      index,
-      ema9: fast,
-      ema21: slow,
-      atr,
-      supports: levels.supports,
-      resistances: levels.resistances,
-      strategy,
-      priceAction: strategy === 'price-action'
-        ? getPriceActionContext(candles.slice(0, index + 1), index)
-        : undefined,
-      timeZone,
-      levelLookback,
-    });
+    const signal = strategy === 'options-trend'
+      ? evaluateOptionsTrendSignal({
+        candles,
+        index,
+        ema9: fast,
+        ema21: slow,
+        rsi: indicators.rsi.get(candle.time),
+        vwap: indicators.vwap.get(candle.time),
+      })
+      : evaluateEntrySignals({
+        candles,
+        index,
+        ema9: fast,
+        ema21: slow,
+        atr,
+        supports: levels.supports,
+        resistances: levels.resistances,
+        strategy,
+        priceAction: strategy === 'price-action'
+          ? getPriceActionContext(candles.slice(0, index + 1), index)
+          : undefined,
+        timeZone,
+        levelLookback,
+      });
     const { longSignal, shortSignal } = signal;
     if (!longSignal && !shortSignal) continue;
 
@@ -170,6 +213,7 @@ function simulate(candles, startIndex, endIndex, indicators, interval, timeZone,
       exitTime: candles[exitIndex].time,
       direction,
       outcome,
+      triggerPrice: signal.triggerPrice ?? null,
       entryPrice: entry,
       exitPrice,
       stopPrice: plan.stop,
@@ -218,10 +262,14 @@ export function backtestSignals(candles, {
   const atr = calculateATR(candles, 14, { interval, timeZone });
   const fast = calculateEMA(candles, 9);
   const slow = calculateEMA(candles, 21);
+  const rsi = calculateRSI(candles, 14);
+  const vwap = calculateVWAP(candles, timeZone || 'Asia/Kolkata');
   const indicators = {
     atr: new Map(atr.map((point) => [point.time, point.value])),
     fast: new Map(fast.map((point) => [point.time, point.value])),
     slow: new Map(slow.map((point) => [point.time, point.value])),
+    rsi: getLatestValuesByCandle(candles, rsi),
+    vwap: getLatestValuesByCandle(candles, vwap),
   };
   const splitIndex = Math.floor(candles.length * 0.7);
   const inSample = simulate(candles, 21, splitIndex, indicators, interval, timeZone, strategy, levelLookback, costs);

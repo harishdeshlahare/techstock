@@ -1,10 +1,10 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 
 const STORAGE_KEY = 'techstock-watchlists';
 
-function loadWatchlists(fallback) {
+function loadWatchlists(fallback, storageKey) {
   try {
-    const saved = localStorage.getItem(STORAGE_KEY);
+    const saved = localStorage.getItem(storageKey);
     if (!saved) return fallback;
     const parsed = JSON.parse(saved);
     return {
@@ -17,16 +17,36 @@ function loadWatchlists(fallback) {
   }
 }
 
-export function useWatchlists(fallback) {
-  const [watchlists, setWatchlists] = useState(() => loadWatchlists(fallback));
+export function useWatchlists(fallback, userId = 'guest') {
+  const storageKey = `${STORAGE_KEY}:${userId}`;
+  const [watchlistsByUser, setWatchlistsByUser] = useState(() => ({
+    [storageKey]: loadWatchlists(fallback, storageKey),
+  }));
+  const hasSavedWatchlists = Object.prototype.hasOwnProperty.call(watchlistsByUser, storageKey);
+  const loadedWatchlists = useMemo(
+    () => hasSavedWatchlists ? null : loadWatchlists(fallback, storageKey),
+    [fallback, hasSavedWatchlists, storageKey],
+  );
+  const watchlists = hasSavedWatchlists ? watchlistsByUser[storageKey] : loadedWatchlists;
+
+  const setWatchlists = useCallback((update) => {
+    setWatchlistsByUser((current) => {
+      const currentWatchlists = Object.prototype.hasOwnProperty.call(current, storageKey)
+        ? current[storageKey]
+        : loadWatchlists(fallback, storageKey);
+      const nextWatchlists = typeof update === 'function' ? update(currentWatchlists) : update;
+      return { ...current, [storageKey]: nextWatchlists };
+    });
+  }, [fallback, storageKey]);
 
   useEffect(() => {
+    if (!Object.prototype.hasOwnProperty.call(watchlistsByUser, storageKey)) return;
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(watchlists));
+      localStorage.setItem(storageKey, JSON.stringify(watchlistsByUser[storageKey]));
     } catch (error) {
       console.error('Unable to save watchlists.', error);
     }
-  }, [watchlists]);
+  }, [storageKey, watchlistsByUser]);
 
   return [watchlists, setWatchlists];
 }

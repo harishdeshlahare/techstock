@@ -1,7 +1,6 @@
-export function getPaperAccountStorageKey(market) {
-  return market === 'India'
-    ? 'techstock-paper-account-india'
-    : 'techstock-paper-account-us';
+export function getPaperAccountStorageKey(market, userId) {
+  const account = market === 'India' ? 'india' : 'us';
+  return userId ? `techstock-paper-account-${userId}-${account}` : `techstock-paper-account-${account}`;
 }
 
 export function createPaperPortfolio(startingCash = 100_000) {

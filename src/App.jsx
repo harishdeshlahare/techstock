@@ -1,5 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
-import { createChart, createSeriesMarkers, CandlestickSeries, LineSeries, HistogramSeries } from 'lightweight-charts';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { calculateATR, calculateEMA, calculateRSI, calculateVWAP, getTrend } from './lib/indicators.js';
 import { buildLiquiditySweepTradeLevels, buildTradeLevels, findSupportResistance } from './lib/levels.js';
 import { backtestSignals, backtestSymbols } from './lib/backtest.js';
@@ -11,18 +10,26 @@ import { DEFAULT_YAHOO_API_BASE_URL, fetchYahooJson, getClosedCandles, getYahooS
 import { INDIAN_INDICES, searchIndianIndices } from './lib/indices.js';
 import { TRADING_THRESHOLDS } from './lib/config/costs.js';
 import ChartView from './components/ChartView.jsx';
-import TradeReportPanel from './components/TradeReportPanel.jsx';
-import TradeHistoryPanel from './components/TradeHistoryPanel.jsx';
-import DashboardHome from './components/DashboardHome.jsx';
 import MarketInspector from './components/MarketInspector.jsx';
-import ForexCryptoPanel from './components/ForexCryptoPanel.jsx';
-import PaperTradingPanel from './components/PaperTradingPanel.jsx';
-import OptionsPanel from './components/OptionsPanel.jsx';
 import { WorkspaceSidebar, WorkspaceTabs } from './components/WorkspaceNavigation.jsx';
+import { getVisibleWorkspacePages } from './lib/workspacePages.js';
+import { useAuth } from './hooks/useAuth.js';
+import { isSupabaseConfigured } from './lib/supabase.js';
 import { useScanner } from './hooks/useScanner.js';
 import { useTradeHistory } from './hooks/useTradeHistory.js';
 import { useWatchlists } from './hooks/useWatchlists.js';
+import { useEntryAlerts } from './hooks/useEntryAlerts.js';
 import ErrorBoundary from './components/ErrorBoundary.jsx';
+
+const AlertCenter = lazy(() => import('./components/AlertCenter.jsx'));
+const TradeReportPanel = lazy(() => import('./components/TradeReportPanel.jsx'));
+const TradeHistoryPanel = lazy(() => import('./components/TradeHistoryPanel.jsx'));
+const DashboardHome = lazy(() => import('./components/DashboardHome.jsx'));
+const ForexCryptoPanel = lazy(() => import('./components/ForexCryptoPanel.jsx'));
+const PaperTradingPanel = lazy(() => import('./components/PaperTradingPanel.jsx'));
+const OptionsPanel = lazy(() => import('./components/OptionsPanel.jsx'));
+const AdminAccessPanel = lazy(() => import('./components/AdminAccessPanel.jsx'));
+
 const AVAILABLE_THEMES = ['dark', 'light', 'ocean'];
 const AVAILABLE_LANGUAGES = ['en', 'hi'];
 
@@ -117,6 +124,15 @@ const FOREX_CRYPTO_INSTRUMENTS = [
   { symbol: 'ETH/USD', yahooSymbol: 'ETH-USD', exchange: 'CRYPTO', currency: 'USD', instrument_name: 'Ethereum', assetClass: 'Crypto' },
   { symbol: 'SOL/USD', yahooSymbol: 'SOL-USD', exchange: 'CRYPTO', currency: 'USD', instrument_name: 'Solana', assetClass: 'Crypto' },
 ];
+
+function sendEntryBrowserNotification(title, body, tag) {
+  if (typeof window === 'undefined' || !('Notification' in window) || window.Notification.permission !== 'granted') return;
+  try {
+    new window.Notification(title, { body, tag });
+  } catch (error) {
+    console.error('Unable to show an entry browser alert.', error);
+  }
+}
 
 function loadCustomScannerStocks() {
   try {
@@ -292,6 +308,22 @@ function resolveMarkerColor(marker) {
 }
 
 function App() {
+  const { session, profile, authLoading, authError, signIn, signOut } = useAuth();
+  const userId = session?.user?.id || 'guest';
+  const {
+    alerts: entryAlerts,
+    error: entryAlertsError,
+    loading: entryAlertsLoading,
+    addAlert: addEntryAlert,
+    markRead: markEntryAlertRead,
+    markAllRead: markAllEntryAlertsRead,
+    removeAlert: removeEntryAlert,
+  } = useEntryAlerts(session?.user?.id || null);
+  const unreadAlertsCount = entryAlerts.filter((alert) => !alert.readAt).length;
+  const isAdmin = profile?.role === 'admin';
+  const visiblePages = getVisibleWorkspacePages(profile?.allowed_tabs, isAdmin);
+  const visibleTabIds = visiblePages.map(([page]) => page);
+  const isAuthenticated = Boolean(session?.user && profile && !authLoading);
   const chartContainerRef = useRef();
   const chartStateRef = useRef(null);
   const chartLoadGenerationRef = useRef(0);
@@ -347,12 +379,11 @@ function App() {
       analysisWorkerRef.current.postMessage({ id, type, payload });
     });
   }
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
   const [loginId, setLoginId] = useState('');
   const [loginPassword, setLoginPassword] = useState('');
   const [loginError, setLoginError] = useState('');
   const [market, setMarket] = useState(loadLastMarket);
-  const [watchlists, setWatchlists] = useWatchlists(DEFAULT_WATCHLISTS);
+  const [watchlists, setWatchlists] = useWatchlists(DEFAULT_WATCHLISTS, userId);
   const [selectedStock, setSelectedStock] = useState(() => loadLastStock(market));
   const [searchQuery, setSearchQuery] = useState(() => loadLastStock(market).symbol);
   const [searchResults, setSearchResults] = useState([]);
@@ -361,6 +392,8 @@ function App() {
   const [timeframe, setTimeframe] = useState('1day');
   const [loading, setLoading] = useState(false);
   const [chartError, setChartError] = useState('');
+  const [chartRendererRetryKey, setChartRendererRetryKey] = useState(0);
+  const [chartRendererReadyKey, setChartRendererReadyKey] = useState(0);
   const [analysis, setAnalysis] = useState(null);
   const [investment, setInvestment] = useState('10000');
   const [capital, setCapital] = useState('10000');
@@ -379,12 +412,24 @@ function App() {
   const [strategyAutoMode, setStrategyAutoMode] = useState(
     () => loadPreference('techstock-signal-strategy-auto', 'auto') === 'auto',
   );
-  const [activeTab, setActiveTab] = useState(() => {
+  const [requestedTab, setActiveTab] = useState(() => {
     const saved = loadPreference('techstock-workspace-tab', 'home');
-    return ['home', 'chart', 'ideas', 'report', 'history', 'paper', 'options', 'forex-crypto'].includes(saved) ? saved : 'home';
+    return ['home', 'alerts', 'chart', 'ideas', 'report', 'history', 'paper', 'options', 'forex-crypto', 'admin'].includes(saved) ? saved : 'home';
   });
+  const activeTab = isAuthenticated && !visibleTabIds.includes(requestedTab)
+    ? visibleTabIds[0] || 'home'
+    : requestedTab;
   const [showPreferences, setShowPreferences] = useState(false);
-  const [tradeHistory, setTradeHistory] = useTradeHistory();
+  const [notificationPermission, setNotificationPermission] = useState(
+    () => typeof window !== 'undefined' && 'Notification' in window
+      ? window.Notification.permission
+      : 'unsupported',
+  );
+  const [notificationMessage, setNotificationMessage] = useState('');
+  const notifiedStockStatusesRef = useRef(new Map());
+  const notifiedOptionStatusesRef = useRef(new Map());
+  const notifiedContractStatusesRef = useRef(new Map());
+  const [tradeHistory, setTradeHistory] = useTradeHistory(userId);
   const [historyMessage, setHistoryMessage] = useState('');
   const [theme, setTheme] = useState(() => {
     const savedTheme = loadPreference('techstock-theme', 'dark');
@@ -491,6 +536,172 @@ function App() {
     }
   }, [analysis?.setupDirection]);
 
+  useEffect(() => {
+    if (!['home', 'chart'].includes(activeTab)) return;
+    const symbol = getYahooSymbol(selectedStock, market);
+    if (!analysis || analysis.symbol !== symbol || analysis.timeframe !== timeframe) return;
+
+    const key = `${market}|${symbol}|${timeframe}|${selectedStrategy}`;
+    const status = analysis.setupDirection || 'Waiting';
+    const alertId = `stock|${key}|${status}|${analysis.candleTime ?? ''}`;
+    const notificationStatus = `${status}|${analysis.candleTime ?? ''}`;
+    const previousStatus = notifiedStockStatusesRef.current.get(key);
+    if (status !== 'Waiting' && previousStatus !== notificationStatus) {
+      const title = `Stock entry confirmed: ${selectedStock.symbol}`;
+      const message = `${status} setup on ${timeframe}.`;
+      const entry = Number(analysis.price);
+      const levels = selectedStrategy === 'liquidity-sweep' && analysis.liquiditySweep
+        ? buildLiquiditySweepTradeLevels({
+          direction: status,
+          entry,
+          sweepExtreme: analysis.liquiditySweep.sweepExtreme,
+          supports: analysis.liquidityPools?.supports || analysis.supports,
+          resistances: analysis.liquidityPools?.resistances || analysis.resistances,
+        })
+        : buildTradeLevels({
+          direction: status,
+          entry,
+          atr: Number(analysis.atr),
+          supports: analysis.supports,
+          resistances: analysis.resistances,
+        });
+      const isNewAlert = addEntryAlert({
+        id: alertId,
+        category: 'stock',
+        title,
+        message,
+        symbol: selectedStock.symbol,
+        market,
+        timeframe,
+        direction: status,
+        strategy: analysis.strategyName,
+        price: analysis.price,
+        candleTime: analysis.candleTime,
+        levelsLabel: 'Chart levels',
+        levels: {
+          entry,
+          stop: levels.stop,
+          target1: levels.target1,
+          target2: levels.target2,
+        },
+        createdAt: new Date().toISOString(),
+        readAt: null,
+      });
+      if (isNewAlert) sendEntryBrowserNotification(title, message, alertId);
+    }
+    notifiedStockStatusesRef.current.set(key, notificationStatus);
+  }, [activeTab, addEntryAlert, analysis, market, selectedStock, selectedStrategy, timeframe]);
+
+  useEffect(() => {
+    if (activeTab !== 'options') return;
+    const optionSetup = selectedOptionsQuote?.indexId === selectedOptionsIndex
+      ? selectedOptionsQuote.setup
+      : null;
+    if (!optionSetup) return;
+
+    const key = `underlying|${selectedOptionsIndex}|${optionSetup.timeframe || ''}`;
+    const signalStatus = optionSetup.signalStatus || 'Waiting';
+    const status = signalStatus === 'Confirmed'
+      ? `${signalStatus}:${optionSetup.setupDirection}:${optionSetup.optionType}`
+      : signalStatus;
+    const notificationStatus = `${status}|${optionSetup.candleTime ?? ''}`;
+    const alertId = `option-underlying|${key}|${notificationStatus}`;
+    const previousStatus = notifiedOptionStatusesRef.current.get(key);
+    if (status.startsWith('Confirmed:') && previousStatus !== notificationStatus) {
+      const title = `Options entry confirmed: ${optionsSidebarIndex.symbol}`;
+      const message = `${optionSetup.setupDirection} ${optionSetup.optionType} setup on ${optionSetup.timeframe}.`;
+      const isNewAlert = addEntryAlert({
+        id: alertId,
+        category: 'option',
+        title,
+        message,
+        symbol: optionsSidebarIndex.symbol,
+        timeframe: optionSetup.timeframe,
+        direction: optionSetup.setupDirection,
+        optionType: optionSetup.optionType,
+        strategy: optionSetup.strategyName,
+        candleTime: optionSetup.candleTime,
+        levelsLabel: 'Underlying index points',
+        levels: {
+          entry: optionSetup.entry,
+          stop: optionSetup.stop,
+          target1: optionSetup.target1,
+          target2: optionSetup.target2,
+        },
+        createdAt: new Date().toISOString(),
+        readAt: null,
+      });
+      if (isNewAlert) sendEntryBrowserNotification(title, message, alertId);
+    }
+    notifiedOptionStatusesRef.current.set(key, notificationStatus);
+  }, [activeTab, addEntryAlert, selectedOptionsIndex, selectedOptionsQuote, optionsSidebarIndex.symbol]);
+
+  async function enableBrowserNotifications() {
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      setNotificationPermission('unsupported');
+      setNotificationMessage('Browser notifications are not supported in this browser.');
+      return;
+    }
+    try {
+      const permission = await window.Notification.requestPermission();
+      setNotificationPermission(permission);
+      setNotificationMessage(permission === 'granted'
+        ? 'Browser alerts are enabled for newly confirmed entries.'
+        : permission === 'denied'
+          ? 'Notifications are blocked. Allow them in your browser or device settings.'
+          : 'Notification permission was not granted.');
+    } catch (error) {
+      setNotificationMessage(`Could not enable browser alerts: ${error.message || 'permission request failed.'}`);
+    }
+  }
+
+  function handleOptionEntryStatus({
+    contract,
+    status,
+    setupDirection,
+    timeframe: optionTimeframe,
+    candleTime,
+    setup,
+  }) {
+    if (!contract) return;
+    const key = `${contract.symbol}|${optionTimeframe}`;
+    const normalizedStatus = status || 'Waiting';
+    const currentStatus = normalizedStatus === 'Confirmed'
+      ? `${normalizedStatus}:${setupDirection || ''}`
+      : normalizedStatus;
+    const notificationStatus = `${currentStatus}|${candleTime ?? setup?.candleTime ?? ''}`;
+    const alertId = `option-contract|${key}|${notificationStatus}`;
+    const previousStatus = notifiedContractStatusesRef.current.get(key);
+    if (currentStatus.startsWith('Confirmed:') && previousStatus !== notificationStatus) {
+      const title = `Option entry confirmed: ${contract.symbol}`;
+      const message = `Confirmed on the ${optionTimeframe} chart.`;
+      const isNewAlert = addEntryAlert({
+        id: alertId,
+        category: 'option',
+        title,
+        message,
+        symbol: contract.symbol,
+        contractSymbol: contract.symbol,
+        timeframe: optionTimeframe,
+        direction: setupDirection,
+        optionType: contract.optionType,
+        strategy: setup?.strategyName,
+        candleTime: candleTime ?? setup?.candleTime,
+        levelsLabel: 'Underlying index points',
+        levels: setup ? {
+          entry: setup.entry,
+          stop: setup.stop,
+          target1: setup.target1,
+          target2: setup.target2,
+        } : null,
+        createdAt: new Date().toISOString(),
+        readAt: null,
+      });
+      if (isNewAlert) sendEntryBrowserNotification(title, message, alertId);
+    }
+    notifiedContractStatusesRef.current.set(key, notificationStatus);
+  }
+
   useEffect(() => () => {
     analysisWorkerRef.current?.terminate();
   }, []);
@@ -595,23 +806,35 @@ function App() {
     setTimeframe((current) => (current === nextTimeframe ? current : nextTimeframe));
   }, [strategyAutoMode, analysis?.trend, analysis?.higherTrend, analysis?.symbol, selectedStock, market, symbolMarketKey]);
 
-  function handleLogin(event) {
+  async function handleLogin(event) {
     event.preventDefault();
-    if (loginId.trim().toLowerCase() === 'hd' && loginPassword === 'hd') {
+    setLoginError('');
+    try {
+      const { error } = await signIn(loginId.trim(), loginPassword);
+      if (error) {
+        setLoginError(error.message);
+        return;
+      }
       setLoginError('');
       setLoginPassword('');
-      setIsAuthenticated(true);
-      return;
+    } catch (error) {
+      setLoginError(error.message || 'Unable to sign in. Please try again.');
     }
-
-    setLoginError('That ID and password do not match. Please try again.');
   }
 
-  function handleLogout() {
-    setIsAuthenticated(false);
-    setLoginId('');
-    setLoginPassword('');
-    setLoginError('');
+  async function handleLogout() {
+    try {
+      const { error } = await signOut();
+      if (error) {
+        setLoginError(`Unable to sign out: ${error.message}`);
+        return;
+      }
+      setLoginId('');
+      setLoginPassword('');
+      setLoginError('');
+    } catch (error) {
+      setLoginError(error.message || 'Unable to sign out.');
+    }
   }
 
   function savePreferences() {
@@ -831,118 +1054,149 @@ function App() {
 
   useEffect(() => {
     if (!isAuthenticated || activeTab !== 'chart' || !chartContainerRef.current) return undefined;
-    fitContentKeyRef.current = '';
-    const palette = {
-      background: themeColor('--surface'),
-      foreground: themeColor('--text'),
-      grid: themeColor('--border'),
-      up: themeColor('--up'),
-      down: themeColor('--down'),
-      accent: themeColor('--accent'),
-      warn: themeColor('--warn'),
-      ema9: themeColor('--ema9'),
-      ema21: themeColor('--ema21'),
-      vwap: themeColor('--vwap'),
-      rsi: themeColor('--rsi'),
-    };
-    const chart = createChart(chartContainerRef.current, {
-      width: chartContainerRef.current.clientWidth,
-      height: chartContainerRef.current.clientHeight || 620,
-      layout: { background: { color: palette.background }, textColor: palette.foreground },
-      grid: { vertLines: { color: palette.grid }, horzLines: { color: palette.grid } },
-      crosshair: { mode: 0 },
-      rightPriceScale: { borderColor: palette.grid },
-      timeScale: {
-        borderColor: palette.grid,
-        timeVisible: true,
-        secondsVisible: false,
-        rightOffset: 5,
-        barSpacing: 8,
-        minBarSpacing: 2,
-      },
-    });
-    const candleSeries = chart.addSeries(CandlestickSeries, {
-      upColor: palette.up, downColor: palette.down, borderVisible: false,
-      wickUpColor: palette.up, wickDownColor: palette.down,
-      priceLineVisible: true,
-      priceScaleMargins: { top: 0.08, bottom: 0.08 },
-    });
-    const ema9Series = chart.addSeries(LineSeries, { color: palette.ema9, lineWidth: 2, title: 'EMA 9' });
-    const ema21Series = chart.addSeries(LineSeries, { color: palette.ema21, lineWidth: 2, title: 'EMA 21' });
-    const vwapSeries = chart.addSeries(LineSeries, { color: palette.vwap, lineWidth: 2, title: 'VWAP' });
-    chart.addPane();
-    const volumeSeries = chart.addSeries(HistogramSeries, {
-      color: palette.up, priceFormat: { type: 'volume' }, priceScaleId: '',
-    }, 1);
-    volumeSeries.applyOptions({ visible: true });
-    chart.addPane();
-    const rsiSeries = chart.addSeries(LineSeries, { color: palette.rsi, lineWidth: 2 }, 2);
-    rsiSeries.createPriceLine({ price: 70, color: palette.down, lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
-    rsiSeries.createPriceLine({ price: 30, color: palette.up, lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
-    chart.panes().forEach((pane, index) => pane.setStretchFactor([0.6, 0.15, 0.25][index] || 0.25));
-    const markerPlugin = createSeriesMarkers(candleSeries, []);
-    const series = { chart, candleSeries, ema9Series, ema21Series, vwapSeries, volumeSeries, rsiSeries };
-    chartStateRef.current = series;
-    markerPluginRef.current = markerPlugin;
-    if (latestChartDataRef.current) {
-      const { candles, ema9, ema21, vwap, volume, rsi } = latestChartDataRef.current;
-      candleSeries.setData(candles);
-      ema9Series.setData(ema9);
-      ema21Series.setData(ema21);
-      vwapSeries.setData(vwap);
-      volumeSeries.setData(volume);
-      rsiSeries.setData(rsi);
-      markerPlugin.setMarkers(latestChartDataRef.current.markers.map((marker) => ({
-        ...marker,
-        color: resolveMarkerColor(marker),
-      })));
-    }
-
-    const resizeObserver = new ResizeObserver((entries) => {
-      const { width, height } = entries[0].contentRect;
-      if (width > 0 && height > 0) chart.applyOptions({ width, height });
-    });
-    resizeObserver.observe(chartContainerRef.current);
-    if (latestChartDataRef.current?.timeZone) {
-      const { timeZone, markers } = latestChartDataRef.current;
-      const formatTime = (time) => formatExchangeTime(time, timeZone);
-      chart.applyOptions({
-        localization: { timeFormatter: formatTime },
-        timeScale: { tickMarkFormatter: formatTime },
-      });
-      markerPlugin.setMarkers(markers.map((marker) => ({ ...marker, color: resolveMarkerColor(marker) })));
-    }
-
-    const crosshairHandler = (param) => {
-      const candle = param.seriesData.get(candleSeries);
-      const ema9 = param.seriesData.get(ema9Series);
-      const ema21 = param.seriesData.get(ema21Series);
-      const rsi = param.seriesData.get(rsiSeries);
-      const legend = crosshairLegendRef.current;
-      if (!legend) return;
-      if (!candle) {
-        legend.textContent = '';
-        legend.hidden = true;
-        return;
-      }
-      legend.hidden = false;
-      legend.textContent = [
-        `O ${candle.open} H ${candle.high} L ${candle.low} C ${candle.close}`,
-        Number.isFinite(ema9?.value) ? `EMA9 ${ema9.value.toFixed(2)}` : '',
-        Number.isFinite(ema21?.value) ? `EMA21 ${ema21.value.toFixed(2)}` : '',
-        Number.isFinite(rsi?.value) ? `RSI ${rsi.value.toFixed(1)}` : '',
-      ].filter(Boolean).join(' · ');
-    };
-    chart.subscribeCrosshairMove(crosshairHandler);
-    return () => {
-      resizeObserver.disconnect();
-      chart.unsubscribeCrosshairMove(crosshairHandler);
-      chart.remove();
-      chartStateRef.current = null;
-      markerPluginRef.current = null;
+    let cancelled = false;
+    let chart;
+    let resizeObserver;
+    let crosshairHandler;
+    let markerPlugin;
+    const cleanupChart = () => {
+      resizeObserver?.disconnect();
+      if (chart && crosshairHandler) chart.unsubscribeCrosshairMove(crosshairHandler);
+      chart?.remove();
+      if (chartStateRef.current?.chart === chart) chartStateRef.current = null;
+      if (markerPluginRef.current === markerPlugin) markerPluginRef.current = null;
       priceLinesRef.current = [];
+      chart = null;
+      resizeObserver = null;
+      crosshairHandler = null;
+      markerPlugin = null;
     };
-  }, [isAuthenticated, activeTab, theme]);
+
+    import('lightweight-charts').then((charting) => {
+      if (cancelled || !chartContainerRef.current) return;
+      const {
+        createChart,
+        createSeriesMarkers,
+        CandlestickSeries,
+        LineSeries,
+        HistogramSeries,
+      } = charting;
+      fitContentKeyRef.current = '';
+      const palette = {
+        background: themeColor('--surface'),
+        foreground: themeColor('--text'),
+        grid: themeColor('--border'),
+        up: themeColor('--up'),
+        down: themeColor('--down'),
+        accent: themeColor('--accent'),
+        warn: themeColor('--warn'),
+        ema9: themeColor('--ema9'),
+        ema21: themeColor('--ema21'),
+        vwap: themeColor('--vwap'),
+        rsi: themeColor('--rsi'),
+      };
+      chart = createChart(chartContainerRef.current, {
+        width: chartContainerRef.current.clientWidth,
+        height: chartContainerRef.current.clientHeight || 620,
+        layout: { background: { color: palette.background }, textColor: palette.foreground },
+        grid: { vertLines: { color: palette.grid }, horzLines: { color: palette.grid } },
+        crosshair: { mode: 0 },
+        rightPriceScale: { borderColor: palette.grid },
+        timeScale: {
+          borderColor: palette.grid,
+          timeVisible: true,
+          secondsVisible: false,
+          rightOffset: 5,
+          barSpacing: 8,
+          minBarSpacing: 2,
+        },
+      });
+      const candleSeries = chart.addSeries(CandlestickSeries, {
+        upColor: palette.up, downColor: palette.down, borderVisible: false,
+        wickUpColor: palette.up, wickDownColor: palette.down,
+        priceLineVisible: true,
+        priceScaleMargins: { top: 0.08, bottom: 0.08 },
+      });
+      const ema9Series = chart.addSeries(LineSeries, { color: palette.ema9, lineWidth: 2, title: 'EMA 9' });
+      const ema21Series = chart.addSeries(LineSeries, { color: palette.ema21, lineWidth: 2, title: 'EMA 21' });
+      const vwapSeries = chart.addSeries(LineSeries, { color: palette.vwap, lineWidth: 2, title: 'VWAP' });
+      chart.addPane();
+      const volumeSeries = chart.addSeries(HistogramSeries, {
+        color: palette.up, priceFormat: { type: 'volume' }, priceScaleId: '',
+      }, 1);
+      volumeSeries.applyOptions({ visible: true });
+      chart.addPane();
+      const rsiSeries = chart.addSeries(LineSeries, { color: palette.rsi, lineWidth: 2 }, 2);
+      rsiSeries.createPriceLine({ price: 70, color: palette.down, lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+      rsiSeries.createPriceLine({ price: 30, color: palette.up, lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+      chart.panes().forEach((pane, index) => pane.setStretchFactor([0.6, 0.15, 0.25][index] || 0.25));
+      markerPlugin = createSeriesMarkers(candleSeries, []);
+      const series = { chart, candleSeries, ema9Series, ema21Series, vwapSeries, volumeSeries, rsiSeries };
+      chartStateRef.current = series;
+      markerPluginRef.current = markerPlugin;
+      if (latestChartDataRef.current) {
+        const { candles, ema9, ema21, vwap, volume, rsi } = latestChartDataRef.current;
+        candleSeries.setData(candles);
+        ema9Series.setData(ema9);
+        ema21Series.setData(ema21);
+        vwapSeries.setData(vwap);
+        volumeSeries.setData(volume);
+        rsiSeries.setData(rsi);
+        markerPlugin.setMarkers(latestChartDataRef.current.markers.map((marker) => ({
+          ...marker,
+          color: resolveMarkerColor(marker),
+        })));
+      }
+  
+      resizeObserver = new ResizeObserver((entries) => {
+        const { width, height } = entries[0].contentRect;
+        if (width > 0 && height > 0) chart.applyOptions({ width, height });
+      });
+      resizeObserver.observe(chartContainerRef.current);
+      if (latestChartDataRef.current?.timeZone) {
+        const { timeZone, markers } = latestChartDataRef.current;
+        const formatTime = (time) => formatExchangeTime(time, timeZone);
+        chart.applyOptions({
+          localization: { timeFormatter: formatTime },
+          timeScale: { tickMarkFormatter: formatTime },
+        });
+        markerPlugin.setMarkers(markers.map((marker) => ({ ...marker, color: resolveMarkerColor(marker) })));
+      }
+  
+      crosshairHandler = (param) => {
+        const candle = param.seriesData.get(candleSeries);
+        const ema9 = param.seriesData.get(ema9Series);
+        const ema21 = param.seriesData.get(ema21Series);
+        const rsi = param.seriesData.get(rsiSeries);
+        const legend = crosshairLegendRef.current;
+        if (!legend) return;
+        if (!candle) {
+          legend.textContent = '';
+          legend.hidden = true;
+          return;
+        }
+        legend.hidden = false;
+        legend.textContent = [
+          `O ${candle.open} H ${candle.high} L ${candle.low} C ${candle.close}`,
+          Number.isFinite(ema9?.value) ? `EMA9 ${ema9.value.toFixed(2)}` : '',
+          Number.isFinite(ema21?.value) ? `EMA21 ${ema21.value.toFixed(2)}` : '',
+          Number.isFinite(rsi?.value) ? `RSI ${rsi.value.toFixed(1)}` : '',
+        ].filter(Boolean).join(' · ');
+      };
+      chart.subscribeCrosshairMove(crosshairHandler);
+      setChartRendererReadyKey((current) => current + 1);
+    }).catch((error) => {
+      if (cancelled) return;
+      cleanupChart();
+      console.error('Unable to load the chart renderer.', error);
+      setChartError('The chart renderer could not be loaded. Retry to try again.');
+    });
+
+    return () => {
+      cancelled = true;
+      cleanupChart();
+    };
+  }, [isAuthenticated, activeTab, theme, chartRendererRetryKey]);
 
   useEffect(() => {
     const series = chartStateRef.current;
@@ -1056,7 +1310,7 @@ function App() {
       }));
     }
     return undefined;
-  }, [showVolume, showSR, showEMA, showVWAP, showRSI, showZones, showMarkers, analysis, tradeDirection, selectedStrategy, theme, isAuthenticated, activeTab]);
+  }, [showVolume, showSR, showEMA, showVWAP, showRSI, showZones, showMarkers, analysis, tradeDirection, selectedStrategy, theme, isAuthenticated, activeTab, chartRendererReadyKey]);
 
   useEffect(() => {
     if (!isAuthenticated) return undefined;
@@ -1393,6 +1647,7 @@ function App() {
           liquidityPools: entrySignals.liquidityPools,
           timeZone,
           timeframe,
+          candleTime: lastCandle.time,
           longScore,
           shortScore,
           longScoreDetails,
@@ -1555,6 +1810,7 @@ function App() {
   }, [isAuthenticated, activeTab, yahooApiBaseUrl, forexCryptoRefreshKey]);
 
   function changeActiveTab(nextTab) {
+    if (!visibleTabIds.includes(nextTab)) return;
     if (nextTab !== activeTab) {
       cancelScan();
       setScannerLoading(false);
@@ -1775,40 +2031,49 @@ function App() {
         </div>
         <section className="login-card" aria-labelledby="login-title">
           <div className="login-brand">
-            <span className="brand-mark" aria-hidden="true">T</span>
+            <img className="brand-mark" src="/techstock-icon.png" alt="" />
             <span>TECHSTOCK</span>
           </div>
           <p className="login-eyebrow">MARKET WORKSPACE</p>
           <h1 id="login-title">Welcome back</h1>
-          <p className="login-description">Sign in to open your charts, watchlists, and intraday tools.</p>
-          <form className="login-form" onSubmit={handleLogin}>
-            <label htmlFor="login-id">Login ID</label>
-            <input
-              id="login-id"
-              name="username"
-              type="text"
-              autoComplete="username"
-              value={loginId}
-              onChange={(event) => setLoginId(event.target.value)}
-              placeholder="Enter your login ID"
-              required
-            />
-            <label htmlFor="login-password">Password</label>
-            <input
-              id="login-password"
-              name="password"
-              type="password"
-              autoComplete="current-password"
-              value={loginPassword}
-              onChange={(event) => setLoginPassword(event.target.value)}
-              placeholder="Enter your password"
-              required
-            />
-            {loginError && <p className="login-error" role="alert">{loginError}</p>}
-            <button type="submit" className="login-submit">Sign in</button>
-          </form>
-          <p className="login-demo">Demo login: ID <strong>hd</strong> · Password <strong>hd</strong></p>
-          <p className="login-security-note">Demo access only. This front-end login is not secure authentication.</p>
+          <p className="login-description">Sign in to open the tabs assigned to your account.</p>
+          {authLoading && <p role="status">Checking your account…</p>}
+          {!authLoading && (
+            <form className="login-form" onSubmit={handleLogin}>
+              <label htmlFor="login-id">{isSupabaseConfigured ? 'Email or demo login ID' : 'Demo login ID'}</label>
+              <input
+                id="login-id"
+                name="username"
+                type="text"
+                autoComplete="username"
+                value={loginId}
+                onChange={(event) => setLoginId(event.target.value)}
+                placeholder={isSupabaseConfigured ? 'Invited email or hd' : 'Enter your login ID'}
+                required
+              />
+              <label htmlFor="login-password">Password</label>
+              <input
+                id="login-password"
+                name="password"
+                type="password"
+                autoComplete="current-password"
+                value={loginPassword}
+                onChange={(event) => setLoginPassword(event.target.value)}
+                placeholder="Enter your password"
+                required
+              />
+              {(loginError || authError) && <p className="login-error" role="alert">{loginError || authError}</p>}
+              <button type="submit" className="login-submit">Sign in</button>
+            </form>
+          )}
+          {session?.user && !authLoading && (
+            <button type="button" className="secondary-button" onClick={handleLogout}>Sign out</button>
+          )}
+          <p className="login-security-note">
+            {isSupabaseConfigured
+              ? 'Supabase accounts are invite-only. Demo login (hd / hd) is local-only and not secure authentication.'
+              : 'Demo access is enabled. This client-side login is not secure authentication.'}
+          </p>
         </section>
         <p className="login-footer">Market data and analysis workspace</p>
       </main>
@@ -1818,11 +2083,13 @@ function App() {
   return (
     <div className="app-shell" data-theme={theme}>
       <header className="app-header">
-        <div>
-          <h1 className="app-title">{text.appTitle}</h1>
-          <p className="app-summary">
-            {text.appSummary}
-          </p>
+        <div className="app-header-brand">
+          <img className="app-header-logo" src="/techstock-icon.png" alt="" />
+          <div className="app-header-copy">
+            <span className="app-header-eyebrow">TECHSTOCK</span>
+            <h1 className="app-title">{text.appTitle}</h1>
+            <p className="app-summary">{text.appSummary}</p>
+          </div>
         </div>
         <div className="header-actions">
           <button
@@ -1840,15 +2107,37 @@ function App() {
       </header>
 
       {showPreferences && (
-        <section id="app-preferences" className="scanner-panel preferences-panel" aria-label="App settings">
+        <section id="app-preferences" className="scanner-panel preferences-panel" aria-labelledby="preferences-title">
           <div className="preferences-heading">
-            <div>
-              <h2>{text.appSettings}</h2>
-              <p>Choose a comfortable theme and configure the market-data proxy used by this device.</p>
+            <div className="preferences-title">
+              <span className="preferences-title-icon" aria-hidden="true">⚙️</span>
+              <div>
+                <h2 id="preferences-title">{text.appSettings}</h2>
+                <p>Choose a comfortable theme and configure the market-data proxy used by this device.</p>
+              </div>
             </div>
             <button type="button" className="preferences-close" onClick={() => setShowPreferences(false)} aria-label="Close settings">×</button>
           </div>
           <div className="preferences-grid">
+            <div className="preference-field preference-alerts">
+              Browser entry alerts
+              <small>
+                Notify when a selected stock or option entry becomes confirmed. Alerts work while this app is open and require browser permission.
+              </small>
+              <button
+                type="button"
+                className="secondary-button"
+                onClick={enableBrowserNotifications}
+                disabled={notificationPermission === 'granted'}
+              >
+                {notificationPermission === 'granted'
+                  ? 'Browser alerts enabled'
+                  : notificationPermission === 'denied'
+                    ? 'Allow alerts in browser settings'
+                    : 'Enable browser alerts'}
+              </button>
+              {notificationMessage && <small role="status">{notificationMessage}</small>}
+            </div>
             <label className="preference-field">
               {text.language}
               <select value={language} onChange={(event) => setLanguage(event.target.value)}>
@@ -1866,7 +2155,7 @@ function App() {
               </select>
               <small>Your choice is saved on this device and also updates the chart colors.</small>
             </label>
-            <label className="preference-field">
+            <label className="preference-field preference-proxy">
               Yahoo API proxy URL
               <input
                 type="url"
@@ -1900,12 +2189,19 @@ function App() {
       )}
 
       <div className="dashboard-layout">
-        <WorkspaceSidebar activeTab={activeTab} onNavigate={changeActiveTab} stock={sidebarStock} />
+        <WorkspaceSidebar
+          activeTab={activeTab}
+          onNavigate={changeActiveTab}
+          stock={sidebarStock}
+          allowedTabs={profile?.allowed_tabs}
+          isAdmin={isAdmin}
+          unreadAlertsCount={unreadAlertsCount}
+        />
 
         <main className="dashboard-main">
       {/* Controls */}
-      {activeTab !== 'options' && (
-      <div className="controls">
+      {activeTab !== 'options' && activeTab !== 'admin' && (
+      <div className="controls market-controls">
         <select
           value={market}
           onChange={(e) => changeMarket(e.target.value)}
@@ -1987,7 +2283,27 @@ function App() {
       </div>
       )}
 
-      <WorkspaceTabs activeTab={activeTab} onNavigate={changeActiveTab} />
+      <WorkspaceTabs
+        activeTab={activeTab}
+        onNavigate={changeActiveTab}
+        allowedTabs={profile?.allowed_tabs}
+        isAdmin={isAdmin}
+        unreadAlertsCount={unreadAlertsCount}
+      />
+
+      <Suspense fallback={<p className="subtle-note" role="status">Loading tab...</p>}>
+      {activeTab === 'admin' && isAdmin && <AdminAccessPanel />}
+
+      {activeTab === 'alerts' && (
+        <AlertCenter
+          alerts={entryAlerts}
+          error={entryAlertsError}
+          loading={entryAlertsLoading}
+          onMarkRead={markEntryAlertRead}
+          onMarkAllRead={markAllEntryAlertsRead}
+          onRemove={removeEntryAlert}
+        />
+      )}
 
       {activeTab === 'home' && (
         <DashboardHome
@@ -2011,13 +2327,13 @@ function App() {
         />
       )}
 
-      {activeTab !== 'options' && activeTab !== 'forex-crypto' && searchError && (
+      {activeTab !== 'options' && activeTab !== 'alerts' && activeTab !== 'forex-crypto' && activeTab !== 'admin' && searchError && (
         <p className="search-error" role="status">
           {searchError}
         </p>
       )}
 
-      {activeTab !== 'options' && activeTab !== 'forex-crypto' && searchResults.length > 0 && (
+      {activeTab !== 'options' && activeTab !== 'alerts' && activeTab !== 'forex-crypto' && activeTab !== 'admin' && searchResults.length > 0 && (
         <div className="search-results" aria-label="Stock search results">
           {searchResults.map((stock, index) => (
             <div className="search-result" key={`${stock.symbol}-${stock.exchange}-${index}`}>
@@ -2060,7 +2376,7 @@ function App() {
 
       {activeTab === 'ideas' && (
         <ErrorBoundary>
-        <section id="panel-ideas" aria-labelledby="tab-ideas" className="scanner-panel" role="tabpanel">
+        <section id="panel-ideas" aria-labelledby="tab-ideas" className="scanner-panel intraday-panel" role="tabpanel">
           <div className="scanner-heading">
             <div>
               <h2>{market} intraday candidates</h2>
@@ -2184,20 +2500,24 @@ function App() {
 
       {activeTab === 'paper' && (
         <PaperTradingPanel
-          key={market}
+          key={`${userId}-${market}`}
           stock={selectedStock}
           currency={analysis?.currency || selectedStock.currency || (market === 'India' ? 'INR' : 'USD')}
           currentPrice={analysis?.price || watchlistQuotes[getYahooSymbol(selectedStock, market)]?.price}
           market={market}
           yahooApiBaseUrl={yahooApiBaseUrl}
+          userId={userId}
         />
       )}
 
       {activeTab === 'options' && (
         <OptionsPanel
+          key={userId}
           selectedIndexId={selectedOptionsIndex}
           onSelectIndex={setSelectedOptionsIndex}
           onUnderlyingQuote={setSelectedOptionsQuote}
+          onEntryStatus={handleOptionEntryStatus}
+          userId={userId}
           yahooApiBaseUrl={yahooApiBaseUrl}
         />
       )}
@@ -2345,6 +2665,8 @@ function App() {
             className="secondary-button"
             onClick={() => {
               forceRefreshRef.current = true;
+              setChartError('');
+              setChartRendererRetryKey((current) => current + 1);
               setRefreshKey((current) => current + 1);
             }}
           >
@@ -2706,6 +3028,7 @@ function App() {
         </>
         </ErrorBoundary>
       )}
+      </Suspense>
         </main>
         <MarketInspector
           marketOpen={marketOpen}
