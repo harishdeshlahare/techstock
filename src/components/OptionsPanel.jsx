@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from 'react';
 import { CandlestickSeries, createChart, HistogramSeries, LineSeries } from 'lightweight-charts';
 import {
   buildGrowwOptionUrl,
@@ -25,6 +25,8 @@ import {
   addOptionEntryReport,
   createOptionEntryReport,
   serializeOptionEntryReports,
+  serializeOptionEntryReportsCsv,
+  updateOptionEntryReportQuote,
 } from '../lib/optionEntryReports.js';
 
 const OPTION_INDICES = INDIAN_INDICES;
@@ -134,6 +136,7 @@ export default function OptionsPanel({
   const reportStorageKey = `${OPTION_ENTRY_REPORTS_STORAGE_KEY}:${userId}`;
   const [entryReportState, setEntryReportState] = useState(() => loadOptionEntryReports(reportStorageKey));
   const entryReportsRef = useRef(entryReportState.reports);
+  const checkingOptionReportsRef = useRef(false);
   const [reportMessage, setReportMessage] = useState('');
   const [backtestResult, setBacktestResult] = useState(null);
   const [backtestLoading, setBacktestLoading] = useState(false);
@@ -214,35 +217,55 @@ export default function OptionsPanel({
   useEffect(() => {
     let active = true;
     let controller;
-    async function refreshIndexQuote() {
+    async function refreshUnderlyingSetup() {
       controller?.abort();
       controller = new AbortController();
       try {
-        const params = new URLSearchParams({ interval: '1d', range: '1d', events: 'div,splits' });
+        const selectedTimeframe = OPTION_TIMEFRAMES[analysisTimeframe];
+        const params = new URLSearchParams({
+          interval: selectedTimeframe.interval,
+          range: selectedTimeframe.range,
+          events: 'div,splits',
+        });
         const data = await fetchYahooJson(
           `/api/yahoo/v8/finance/chart/${encodeURIComponent(selectedIndex.yahooSymbol)}?${params}`,
           yahooApiBaseUrl,
           { ttl: 0, force: true, signal: controller.signal },
         );
         const result = data.chart?.result?.[0];
-        const price = Number(result?.meta?.regularMarketPrice);
-        if (active && !data.chart?.error && Number.isFinite(price) && price > 0) {
+        const candles = getClosedCandles(parseYahooCandles(result), result, analysisTimeframe);
+        if (data.chart?.error || candles.length < 22) return;
+        const quote = Number(result?.meta?.regularMarketPrice);
+        const latestClose = candles.at(-1)?.close;
+        const price = Number.isFinite(quote) && quote > 0 ? quote : latestClose;
+        if (active && Number.isFinite(price) && price > 0) {
+          const setup = buildNiftyTrendSetup(candles, {
+            interval: analysisTimeframe,
+            timeZone: result?.meta?.exchangeTimezoneName || 'Asia/Kolkata',
+          });
           const updatedAt = new Date();
-          setCurrentSpot({ price, source: 'Yahoo Finance index quote' });
+          setUnderlyingCandles(candles);
+          setUnderlyingSetup(setup);
+          setCurrentSpot({
+            price,
+            source: Number.isFinite(quote) && quote > 0
+              ? 'Yahoo Finance index quote'
+              : `Last completed ${selectedTimeframe.label} close`,
+          });
           setQuoteUpdatedAt(updatedAt);
-          onUnderlyingQuote?.({ indexId: selectedIndex.id, price, setup: underlyingSetup });
+          onUnderlyingQuote?.({ indexId: selectedIndex.id, price, setup });
         }
       } catch {
         if (controller.signal.aborted) return;
       }
     }
-    const timer = window.setInterval(refreshIndexQuote, 30_000);
+    const timer = window.setInterval(refreshUnderlyingSetup, 30_000);
     return () => {
       active = false;
       window.clearInterval(timer);
       controller?.abort();
     };
-  }, [selectedIndex.id, selectedIndex.yahooSymbol, yahooApiBaseUrl, underlyingSetup, onUnderlyingQuote]);
+  }, [selectedIndex.id, selectedIndex.yahooSymbol, yahooApiBaseUrl, analysisTimeframe, expiryDate, strike, onUnderlyingQuote]);
 
   useEffect(() => {
     if (autoDirection && underlyingSetup?.optionType && optionType !== underlyingSetup.optionType) {
@@ -357,8 +380,51 @@ export default function OptionsPanel({
     return () => controller.abort();
   }, [generatedUrl, quoteRefreshKey, yahooApiBaseUrl]);
 
-  function saveConfirmedOptionEntry(contract, setup, underlyingPrice, candleDate) {
+  function saveConfirmedOptionEntry(contract, setup, underlyingPrice, candleDate, options = {}) {
     const reportIndex = OPTION_INDICES.find((index) => index.id === contract.indexId) || selectedIndex;
+    let activeContractMatches = false;
+    try {
+      activeContractMatches = parseGrowwOptionUrl(generatedUrl).symbol === contract.symbol;
+    } catch {
+      activeContractMatches = false;
+    }
+    const manualPremium = activeContractMatches && activePremiumOverride !== null &&
+      Number.isFinite(Number(activePremiumOverride))
+      ? Number(activePremiumOverride)
+      : null;
+    const quotedPremium = activeContractMatches && Number.isFinite(activeOptionQuote?.quote?.ltp)
+      ? activeOptionQuote.quote.ltp
+      : null;
+    const observedPremium = manualPremium ?? quotedPremium;
+    const observedVolatility = observedPremium > 0
+      ? estimateImpliedVolatility({
+        optionType: contract.optionType,
+        strike: contract.strike,
+        underlyingPrice,
+        marketPremium: observedPremium,
+        expiryDate: contract.expiryDate,
+      })
+      : null;
+    const volatilityPercent = observedVolatility ?? (
+      Number.isFinite(premiumVolatilityValue) && premiumVolatilityValue > 0
+        ? premiumVolatilityValue
+        : 15
+    );
+    const estimatePremiumAt = (targetUnderlying) => {
+      if (!Number.isFinite(targetUnderlying)) return null;
+      try {
+        return estimateOptionPremium({
+          optionType: contract.optionType,
+          strike: contract.strike,
+          underlyingPrice,
+          targetUnderlying,
+          expiryDate: contract.expiryDate,
+          volatilityPercent,
+        }).targetPremium;
+      } catch {
+        return null;
+      }
+    };
     const report = createOptionEntryReport({
       contract,
       indexName: reportIndex.name,
@@ -366,28 +432,43 @@ export default function OptionsPanel({
       underlyingPrice,
       timeframe: analysisTimeframe,
       candleDate,
+      premiumEntry: observedPremium ?? estimatePremiumAt(setup.entry),
+      premiumEntrySource: manualPremium !== null
+        ? 'Manual premium'
+        : quotedPremium !== null
+          ? 'Groww delayed quote'
+          : `Model estimate (${volatilityPercent}% IV)`,
+      premiumTarget1: estimatePremiumAt(setup.target1),
+      premiumTarget2: estimatePremiumAt(setup.target2),
     });
     const nextReports = addOptionEntryReport(entryReportsRef.current, report);
     if (nextReports === entryReportsRef.current) {
-      setReportMessage(`This ${contract.symbol} confirmation is already in the report.`);
+      if (!options.silentDuplicate) {
+        setReportMessage(`This ${contract.symbol} confirmation is already in the report.`);
+      }
       return;
     }
 
+    if (!persistOptionEntryReports(nextReports)) return;
+    setReportMessage(`Saved confirmed entry for ${contract.symbol}.`);
+  }
+
+  const persistOptionEntryReports = useCallback((nextReports) => {
     try {
       window.localStorage.setItem(reportStorageKey, JSON.stringify(nextReports));
     } catch (saveError) {
       console.error('Unable to save confirmed option entry report.', saveError);
       setEntryReportState((current) => ({
         ...current,
-        error: `Unable to save confirmed option entry report: ${saveError.message || 'storage is unavailable.'}`,
+        error: `Unable to update confirmed option entry reports: ${saveError.message || 'storage is unavailable.'}`,
       }));
-      return;
+      return false;
     }
 
     entryReportsRef.current = nextReports;
     setEntryReportState({ reports: nextReports, error: '' });
-    setReportMessage(`Saved confirmed entry for ${contract.symbol}.`);
-  }
+    return true;
+  }, [reportStorageKey]);
 
   function downloadOptionEntryReports() {
     try {
@@ -411,6 +492,81 @@ export default function OptionsPanel({
       }));
     }
   }
+
+  function downloadOptionEntryReportsCsv() {
+    try {
+      const blob = new Blob(
+        [serializeOptionEntryReportsCsv(entryReportState.reports)],
+        { type: 'text/csv;charset=utf-8' },
+      );
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `confirmed-option-entry-reports-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 0);
+    } catch (downloadError) {
+      console.error('Unable to export confirmed option entry CSV.', downloadError);
+      setEntryReportState((current) => ({
+        ...current,
+        error: `Unable to export option entry CSV: ${downloadError.message || 'download failed.'}`,
+      }));
+    }
+  }
+
+  useEffect(() => {
+    const controller = new AbortController();
+
+    async function checkSelectedIndexTargets() {
+      if (controller.signal.aborted || checkingOptionReportsRef.current) return;
+      checkingOptionReportsRef.current = true;
+      const reports = entryReportsRef.current.filter((report) => (
+        report.indexId === selectedIndex.id &&
+        getOptionExpiryStatus(report.expiryDate) !== 'expired' &&
+        ((!report.premiumTarget1HitAt && Number.isFinite(report.premiumTarget1)) ||
+          (!report.premiumTarget2HitAt && Number.isFinite(report.premiumTarget2)))
+      ));
+
+      try {
+        await Promise.all(reports.map(async (report) => {
+          try {
+            const quote = await fetchGrowwOptionQuote({
+              symbol: report.contractSymbol,
+              indexId: report.indexId,
+            }, {
+              signal: controller.signal,
+              force: true,
+              baseUrl: yahooApiBaseUrl,
+            });
+            if (controller.signal.aborted) return;
+            const checkedAt = new Date(quote.timestamp || Date.now()).toISOString();
+            const nextReports = updateOptionEntryReportQuote(
+              entryReportsRef.current,
+              report.id,
+              quote.ltp,
+              checkedAt,
+            );
+            if (nextReports !== entryReportsRef.current && persistOptionEntryReports(nextReports)) {
+              setReportMessage(`Premium target reached for ${report.contractSymbol}.`);
+            }
+          } catch {
+            if (controller.signal.aborted) return;
+          }
+        }));
+      } finally {
+        checkingOptionReportsRef.current = false;
+      }
+    }
+
+    void checkSelectedIndexTargets();
+    const timer = window.setInterval(checkSelectedIndexTargets, 30_000);
+    return () => {
+      window.clearInterval(timer);
+      controller.abort();
+    };
+  }, [selectedIndex.id, yahooApiBaseUrl, reportStorageKey, persistOptionEntryReports]);
 
   async function analyzeContract(url) {
     setLoading(true);
@@ -762,6 +918,36 @@ export default function OptionsPanel({
     ]
     : null;
 
+  const saveUnderlyingSignalReport = useEffectEvent(() => {
+    if (underlyingSetup?.signalStatus !== 'Confirmed' || !underlyingSetup.optionType ||
+        !Number.isFinite(currentSpot?.price)) return;
+    try {
+      const reportExpiry = getOptionExpiryStatus(expiryDate) === 'expired'
+        ? getNextScheduledExpiryDate(selectedIndex.id)
+        : expiryDate;
+      const step = getOptionStrikeStep(selectedIndex.id);
+      const reportStrike = Number.isFinite(Number(strike)) && Number(strike) > 0
+        ? Number(strike)
+        : Math.round(currentSpot.price / step) * step;
+      const url = buildGrowwOptionUrl({
+        indexId: selectedIndex.id,
+        expiryDate: reportExpiry,
+        strike: reportStrike,
+        optionType: underlyingSetup.optionType,
+      });
+      const contract = parseGrowwOptionUrl(url);
+      const candleDate = formatCandleDate(underlyingSetup.candleTime, 'Asia/Kolkata', analysisTimeframe);
+      saveConfirmedOptionEntry(contract, underlyingSetup, currentSpot.price, candleDate, { silentDuplicate: true });
+    } catch (saveError) {
+      console.warn('Unable to add the selected-index confirmation to the option report.', saveError);
+    }
+  });
+
+  useEffect(() => {
+    const timer = window.setTimeout(saveUnderlyingSignalReport, 0);
+    return () => window.clearTimeout(timer);
+  }, [underlyingSetup, currentSpot, selectedIndex.id, expiryDate, strike, analysisTimeframe]);
+
   return (
     <section id="panel-options" aria-labelledby="tab-options" className="scanner-panel options-panel" role="tabpanel">
       <div className="scanner-heading">
@@ -791,7 +977,7 @@ export default function OptionsPanel({
             <h3 id="nifty-options-chart-title">{selectedIndex.name} underlying · {OPTION_TIMEFRAMES[analysisTimeframe].label} chart</h3>
             <p>{currentSpot ? `${formatPrice(currentSpot.price)} · ${currentSpot.source}` : 'Loading underlying index data…'}</p>
             {quoteUpdatedAt && <small className="nifty-quote-refresh-note">
-              Auto-refreshes every 30 seconds · updated {new Intl.DateTimeFormat('en-IN', {
+              Selected index signal checks every 30 seconds while this view is active · updated {new Intl.DateTimeFormat('en-IN', {
                 hour: '2-digit', minute: '2-digit', second: '2-digit', timeZone: 'Asia/Kolkata',
               }).format(quoteUpdatedAt)} IST
             </small>}
@@ -1349,17 +1535,27 @@ export default function OptionsPanel({
           <div>
             <h3 id="confirmed-option-reports-title">Confirmed option entry reports</h3>
             <p className="subtle-note">
-              Saved in this browser for this user. Export JSON to download or back up these chart confirmations.
+              Saved in this browser for this user. Premium targets are model estimates; hit status uses later Groww delayed quotes while this index view is open.
             </p>
           </div>
-          <button
-            type="button"
-            className="secondary-button"
-            onClick={downloadOptionEntryReports}
-            disabled={!entryReportState.reports.length}
-          >
-            Export JSON
-          </button>
+          <div className="option-entry-report-actions">
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={downloadOptionEntryReports}
+              disabled={!entryReportState.reports.length}
+            >
+              Export JSON
+            </button>
+            <button
+              type="button"
+              className="secondary-button"
+              onClick={downloadOptionEntryReportsCsv}
+              disabled={!entryReportState.reports.length}
+            >
+              Export CSV for Excel
+            </button>
+          </div>
         </div>
         {entryReportState.error && <p className="options-error" role="alert">{entryReportState.error}</p>}
         {reportMessage && <p className="history-message" role="status">{reportMessage}</p>}
@@ -1383,15 +1579,31 @@ export default function OptionsPanel({
                   <div><span>Stop (index)</span><strong>{formatPrice(report.stop)}</strong></div>
                   <div><span>Target 1 (index)</span><strong>{formatPrice(report.target1)}</strong></div>
                   <div><span>Target 2 (index)</span><strong>{formatPrice(report.target2)}</strong></div>
+                  <div>
+                    <span>Premium entry · {report.premiumEntrySource || 'source unavailable'}</span>
+                    <strong>₹{formatPrice(report.premiumEntry)}</strong>
+                  </div>
+                  <div>
+                    <span>Premium target 1</span>
+                    <strong>₹{formatPrice(report.premiumTarget1)} · {report.premiumTarget1HitAt
+                      ? `Hit at ₹${formatPrice(report.premiumTarget1HitPrice)} · ${new Date(report.premiumTarget1HitAt).toLocaleString()}`
+                      : 'Not hit'}</strong>
+                  </div>
+                  <div>
+                    <span>Premium target 2</span>
+                    <strong>₹{formatPrice(report.premiumTarget2)} · {report.premiumTarget2HitAt
+                      ? `Hit at ₹${formatPrice(report.premiumTarget2HitPrice)} · ${new Date(report.premiumTarget2HitAt).toLocaleString()}`
+                      : 'Not hit'}</strong>
+                  </div>
                 </div>
               </article>
             ))}
           </div>
         ) : (
-          <p className="history-empty">No confirmed option entries have been saved yet. Reports are added when contract analysis confirms an entry.</p>
+          <p className="history-empty">No confirmed option entries have been saved yet. Reports are added when the selected index or an analyzed contract confirms an entry.</p>
         )}
         <p className="subtle-note">
-          These reports record technical signals only; they do not represent placed orders or verified fills. Entry, stop, and target levels are index references.
+          Premium targets are model estimates, not guaranteed fills. Target hits are based on delayed quote checks while this index view is active; index entry, stop, and target levels are references, not placed orders.
         </p>
       </section>
     </section>

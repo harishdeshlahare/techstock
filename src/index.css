@@ -1803,6 +1803,13 @@ select {
   min-width: 0;
 }
 
+.option-entry-report-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
 .option-entry-report-card {
   min-width: 0;
   padding: 12px;
@@ -4393,6 +4400,17 @@ select {
   .option-backtest .scanner-heading {
     align-items: stretch;
     flex-direction: column;
+  }
+
+  .option-entry-report-actions {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .option-entry-report-actions .secondary-button {
+    width: 100%;
+    min-height: 46px;
+    justify-content: center;
   }
 
   .app-shell input:not([type='checkbox']),
